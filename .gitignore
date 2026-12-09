@@ -1,0 +1,17 @@
+# Build outputs
+/target
+/dist
+/dist-ssr
+node_modules/
+*.local
+
+# IDE & OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+
+# Tauri & logs
+src-tauri/target/
+src-tauri/gen/schemas/
+*.log

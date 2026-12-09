@@ -1,0 +1,16 @@
+[package]
+name = "jarguard-cli"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Fast offline CLI scanner and bytecode diff tool for Minecraft JARs."
+
+[[bin]]
+name = "jarguard"
+path = "src/main.rs"
+
+[dependencies]
+jarguard-core.workspace = true
+clap.workspace = true
+serde_json.workspace = true

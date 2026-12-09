@@ -1,0 +1,16 @@
+[package]
+name = "jarguard-mcp"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Offline stdio MCP server exposing PufferFish JarGuard static analysis tools for AI agents."
+
+[[bin]]
+name = "jarguard-mcp"
+path = "src/main.rs"
+
+[dependencies]
+jarguard-core.workspace = true
+serde.workspace = true
+serde_json.workspace = true

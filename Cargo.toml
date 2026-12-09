@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/jarguard-core",
+    "crates/jarguard-cli",
+    "crates/jarguard-mcp",
+    "src-tauri",
+]
+
+[workspace.package]
+version = "1.0.0"
+edition = "2021"
+authors = ["PufferFish Tools"]
+license = "MIT"
+
+[workspace.dependencies]
+jarguard-core = { path = "crates/jarguard-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+toml = "0.8"
+zip = { version = "2", default-features = false, features = ["deflate"] }
+cafebabe = "0.7"
+rayon = "1.10"
+sha2 = "0.10"
+hex = "0.4"
+base64 = "0.22"
+regex = "1.11"
+walkdir = "2.5"
+thiserror = "2"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+clap = { version = "4.5", features = ["derive"] }
+dirs = "6"
