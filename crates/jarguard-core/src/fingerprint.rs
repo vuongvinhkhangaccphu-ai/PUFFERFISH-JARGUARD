@@ -530,6 +530,7 @@ mod tests {
             bitwise_ops: 0,
             array_ops: 0,
             has_backward_branch: false,
+            pre_super_invokestatic: Vec::new(),
         }
     }
 

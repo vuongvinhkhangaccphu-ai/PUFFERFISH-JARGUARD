@@ -191,6 +191,8 @@ pub struct MethodSummary {
     pub array_ops: u32,
     #[serde(default)]
     pub has_backward_branch: bool,
+    #[serde(default)]
+    pub pre_super_invokestatic: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

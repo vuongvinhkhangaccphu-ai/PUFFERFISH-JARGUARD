@@ -192,6 +192,39 @@ impl TestClassBuilder {
         self.methods.push(method_bytes);
     }
 
+    fn add_raw_method(
+        &mut self,
+        name: &str,
+        descriptor: &str,
+        access_flags: u16,
+        code: Vec<u8>,
+        _annotations: &[&str],
+    ) {
+        let name_idx = self.add_utf8(name);
+        let desc_idx = self.add_utf8(descriptor);
+        let code_attr_name_idx = self.add_utf8("Code");
+
+        let mut code_attr = Vec::new();
+        code_attr.extend_from_slice(&code_attr_name_idx.to_be_bytes());
+        let attr_len = (2 + 2 + 4 + code.len() + 2 + 2) as u32;
+        code_attr.extend_from_slice(&attr_len.to_be_bytes());
+        code_attr.extend_from_slice(&8u16.to_be_bytes()); // max_stack
+        code_attr.extend_from_slice(&8u16.to_be_bytes()); // max_locals
+        code_attr.extend_from_slice(&(code.len() as u32).to_be_bytes());
+        code_attr.extend_from_slice(&code);
+        code_attr.extend_from_slice(&0u16.to_be_bytes()); // exception_table_length
+        code_attr.extend_from_slice(&0u16.to_be_bytes()); // attributes_count
+
+        let mut method_bytes = Vec::new();
+        method_bytes.extend_from_slice(&access_flags.to_be_bytes());
+        method_bytes.extend_from_slice(&name_idx.to_be_bytes());
+        method_bytes.extend_from_slice(&desc_idx.to_be_bytes());
+        method_bytes.extend_from_slice(&1u16.to_be_bytes()); // 1 attribute (Code)
+        method_bytes.extend_from_slice(&code_attr);
+
+        self.methods.push(method_bytes);
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn add_method_with_ops(
         &mut self,
@@ -1772,5 +1805,180 @@ fn scenario_18_multibyte_utf8_ldc_string_no_panic() {
             .iter()
             .any(|m| m.disassembly.iter().any(|line| line.contains("ldc"))),
         "Expected formatted ldc disassembly for multibyte UTF-8 string"
+    );
+}
+
+#[test]
+fn scenario_19_worm_pre_super_hook_zero_byte_marker_homoglyph_mrjar_and_timestamp_skew() {
+    use zip::DateTime;
+
+    let plugin_yml = b"name: CleanShop\nversion: 1.4.2\nmain: com.clean.shop.Main\n".to_vec();
+
+    // Entrypoint with an injected `invokestatic z/Q/k.init:()V` BEFORE `invokespecial JavaPlugin.<init>:()V`
+    let mut main_cls =
+        TestClassBuilder::new("com/clean/shop/Main", "org/bukkit/plugin/java/JavaPlugin");
+    let hook_ref = main_cls.add_methodref("z/Q/k", "init", "()V");
+    let super_ref = main_cls.add_methodref("org/bukkit/plugin/java/JavaPlugin", "<init>", "()V");
+    let mut init_code = Vec::new();
+    init_code.push(0xB8); // invokestatic z/Q/k.init:()V
+    init_code.extend_from_slice(&hook_ref.to_be_bytes());
+    init_code.push(0x2A); // aload_0
+    init_code.push(0xB7); // invokespecial JavaPlugin.<init>:()V
+    init_code.extend_from_slice(&super_ref.to_be_bytes());
+    init_code.push(0xB1); // return
+    main_cls.add_raw_method("<init>", "()V", 0x0001, init_code, &[]);
+
+    let mut worm_cls = TestClassBuilder::new("z/Q/k", "java/lang/Object");
+    worm_cls.add_method("init", "()V", &["ok"], &[]);
+
+    // Build JAR with baseline date 2024-05-01 for 7 clean classes, and 2025-02-10 for Main + z/Q/k
+    let baseline_dt = DateTime::from_date_and_time(2024, 5, 1, 10, 0, 0).unwrap();
+    let injected_dt = DateTime::from_date_and_time(2025, 2, 10, 23, 30, 0).unwrap();
+
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let base_opts = SimpleFileOptions::default().last_modified_time(baseline_dt);
+        let inj_opts = SimpleFileOptions::default().last_modified_time(injected_dt);
+
+        writer.start_file("plugin.yml", base_opts).unwrap();
+        writer.write_all(&plugin_yml).unwrap();
+
+        for i in 1..=7 {
+            let cname = format!("com/clean/shop/Helper{}", i);
+            let mut h = TestClassBuilder::new(&cname, "java/lang/Object");
+            h.add_method("run", "()V", &["helper"], &[]);
+            writer
+                .start_file(format!("{}.class", cname), base_opts)
+                .unwrap();
+            writer.write_all(&h.build()).unwrap();
+        }
+
+        // Injected entrypoint & obfuscated worm class with newer timestamp
+        writer
+            .start_file("com/clean/shop/Main.class", inj_opts)
+            .unwrap();
+        writer.write_all(&main_cls.build()).unwrap();
+
+        writer.start_file("z/Q/k.class", inj_opts).unwrap();
+        writer.write_all(&worm_cls.build()).unwrap();
+
+        // Zero-byte .gitkeep_ worm marker
+        writer.start_file(".gitkeep_", inj_opts).unwrap();
+
+        // Bogus MRJAR version 38 + Cyrillic 'а' (U+0430) homoglyph .class filename
+        writer
+            .start_file("META-INF/versions/38/module-info.cl\u{0430}ss", inj_opts)
+            .unwrap();
+        writer.write_all(b"hidden payload").unwrap();
+
+        writer.finish().unwrap();
+    }
+    let jar = cursor.into_inner();
+
+    let report = scan_jar_bytes(
+        &jar,
+        "CleanShop-infected.jar",
+        "CleanShop-infected.jar",
+        &AllowlistConfig::default(),
+    )
+    .expect("scan should succeed");
+
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ENTRYPOINT_PRE_SUPER_INIT_HOOK" && f.severity == Severity::Critical),
+        "Expected Critical ENTRYPOINT_PRE_SUPER_INIT_HOOK, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "WORM_ZERO_BYTE_MARKER" && f.severity == Severity::Critical),
+        "Expected Critical WORM_ZERO_BYTE_MARKER, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ZIP_HOMOGLYPH_CLASS" && f.severity == Severity::High),
+        "Expected High ZIP_HOMOGLYPH_CLASS, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ZIP_INVALID_MRJAR_VERSION" && f.severity == Severity::High),
+        "Expected High ZIP_INVALID_MRJAR_VERSION, got: {:?}",
+        report.findings
+    );
+    assert!(
+        report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ZIP_TIMESTAMP_SKEW" && f.severity == Severity::Critical),
+        "Expected Critical ZIP_TIMESTAMP_SKEW, got: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn scenario_20_newarray_flush_separates_consecutive_byte_arrays() {
+    let plugin_yml = b"name: MultiArray\nversion: 1.0.0\nmain: com.test.MultiArr\n".to_vec();
+    let mut cls = TestClassBuilder::new("com/test/MultiArr", "java/lang/Object");
+
+    // Array 1: XOR-0x55 encoded "https://evil.test/p.jar"
+    let payload: Vec<u8> = b"https://evil.test/p.jar".iter().map(|b| b ^ 0x55).collect();
+    // Array 2: non-printable binary data that would corrupt XOR recovery if concatenated with Array 1
+    let binary_noise: [u8; 8] = [0x00, 0xFF, 0x01, 0xFE, 0x02, 0xFD, 0x03, 0xFC];
+
+    let mut code = Vec::new();
+    // newarray T_BYTE (8) for Array 1
+    code.extend_from_slice(&[0x10, payload.len() as u8, 0xBC, 8]);
+    for (idx, &b) in payload.iter().enumerate() {
+        code.push(0x59); // dup
+        code.extend_from_slice(&[0x10, idx as u8]); // bipush idx
+        code.extend_from_slice(&[0x10, b]); // bipush val
+        code.push(0x54); // bastore
+    }
+    code.push(0x57); // pop
+
+    // newarray T_BYTE (8) for Array 2 -> must flush Array 1 before accumulating Array 2
+    code.extend_from_slice(&[0x10, binary_noise.len() as u8, 0xBC, 8]);
+    for (idx, &b) in binary_noise.iter().enumerate() {
+        code.push(0x59); // dup
+        code.extend_from_slice(&[0x10, idx as u8]);
+        code.extend_from_slice(&[0x10, b]);
+        code.push(0x54); // bastore
+    }
+    code.push(0x57); // pop
+    code.push(0xB1); // return
+
+    cls.add_raw_method("decode", "()V", 0x0001, code, &[]);
+
+    let jar = build_jar(&[
+        ("plugin.yml", plugin_yml),
+        ("com/test/MultiArr.class", cls.build()),
+    ]);
+
+    let report = scan_jar_bytes(
+        &jar,
+        "MultiArray.jar",
+        "MultiArray.jar",
+        &AllowlistConfig::default(),
+    )
+    .expect("scan should succeed");
+
+    assert!(
+        report
+            .decoded_strings
+            .iter()
+            .any(|d| d.decoded.contains("https://evil.test/p.jar") && d.suspicious),
+        "Expected Array 1 XOR 'https://evil.test/p.jar' to be recovered cleanly despite Array 2 binary noise, got: {:?}",
+        report.decoded_strings
     );
 }

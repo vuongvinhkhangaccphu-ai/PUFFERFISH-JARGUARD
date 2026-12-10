@@ -134,6 +134,9 @@ pub fn parse_class_bytes(
         let mut bitwise_ops: u32 = 0;
         let mut array_ops: u32 = 0;
         let mut has_backward_branch = false;
+        let mut pre_super_invokestatic: Vec<String> = Vec::new();
+        let is_init_method = method_name == "<init>";
+        let mut seen_super_or_this_init = !is_init_method;
         let is_hashcode_or_equals = method_name == "hashCode" || method_name == "equals";
 
         // Track byte[] / char[] / int[] array construction & StringBuilder/String.concat folding
@@ -174,10 +177,21 @@ pub fn parse_class_bytes(
                             | Opcode::Lushr => {
                                 bitwise_ops += 1;
                             }
+                            Opcode::Newarray(_) => {
+                                array_ops += 1;
+                                flush_array_buffers(
+                                    &mut byte_buf,
+                                    &mut int_buf,
+                                    &mut char_buf,
+                                    has_xor_ops,
+                                    &internal_name,
+                                    &method_name,
+                                    &mut decoded_strings,
+                                );
+                            }
                             Opcode::Baload
                             | Opcode::Caload
                             | Opcode::Iaload
-                            | Opcode::Newarray(_)
                             | Opcode::Arraylength => {
                                 array_ops += 1;
                             }
@@ -292,21 +306,38 @@ pub fn parse_class_bytes(
                             }
                             Opcode::Invokestatic(mref) => {
                                 last_ldc_str = None;
+                                let owner = mref.class_name.to_string();
+                                let name = mref.name_and_type.name.to_string();
+                                let desc = mref.name_and_type.descriptor.to_string();
+                                if is_init_method && !seen_super_or_this_init {
+                                    pre_super_invokestatic.push(format!("{}.{}:{}", owner, name, desc));
+                                }
                                 calls.push(MethodCall {
                                     opcode: "invokestatic".to_string(),
-                                    owner: mref.class_name.to_string(),
-                                    name: mref.name_and_type.name.to_string(),
-                                    descriptor: mref.name_and_type.descriptor.to_string(),
+                                    owner,
+                                    name,
+                                    descriptor: desc,
                                     is_dynamic: false,
                                 });
                             }
                             Opcode::Invokespecial(mref) => {
                                 last_ldc_str = None;
+                                let owner = mref.class_name.to_string();
+                                let name = mref.name_and_type.name.to_string();
+                                let desc = mref.name_and_type.descriptor.to_string();
+                                if is_init_method
+                                    && !seen_super_or_this_init
+                                    && name == "<init>"
+                                    && (owner == internal_name
+                                        || super_name.as_deref() == Some(owner.as_str()))
+                                {
+                                    seen_super_or_this_init = true;
+                                }
                                 calls.push(MethodCall {
                                     opcode: "invokespecial".to_string(),
-                                    owner: mref.class_name.to_string(),
-                                    name: mref.name_and_type.name.to_string(),
-                                    descriptor: mref.name_and_type.descriptor.to_string(),
+                                    owner,
+                                    name,
+                                    descriptor: desc,
                                     is_dynamic: false,
                                 });
                             }
@@ -352,103 +383,16 @@ pub fn parse_class_bytes(
             }
         }
 
-        // Flush reconstructed byte[] array (plain text AND single-byte XOR recovery!)
-        if byte_buf.len() >= 5 {
-            let mut plain_suspicious = false;
-            if let Some(trimmed) = printable_bytes(&byte_buf) {
-                plain_suspicious = is_suspicious_decoded(&trimmed);
-                if trimmed.len() >= 6 && (plain_suspicious || !has_xor_ops) {
-                    decoded_strings.push(DecodedString {
-                        encoding: "byte_array".to_string(),
-                        raw_preview: format!("byte[{}]", byte_buf.len()),
-                        suspicious: plain_suspicious,
-                        decoded: trimmed,
-                        class_name: internal_name.clone(),
-                        method_name: Some(method_name.clone()),
-                    });
-                }
-            }
-            if !plain_suspicious {
-                if let Some((key, decoded)) = try_bruteforce_single_byte_xor(&byte_buf) {
-                    decoded_strings.push(DecodedString {
-                        encoding: format!("byte_array+xor_0x{:02x}", key),
-                        raw_preview: format!("byte[{}]", byte_buf.len()),
-                        suspicious: true,
-                        decoded,
-                        class_name: internal_name.clone(),
-                        method_name: Some(method_name.clone()),
-                    });
-                }
-            }
-        }
-
-        // Flush reconstructed int[] array (plain ASCII AND XOR encrypted)
-        if int_buf.len() >= 5 {
-            let mut plain_suspicious = false;
-            if let Some(trimmed) = printable_bytes(&int_buf) {
-                if trimmed.len() >= 6 && is_suspicious_decoded(&trimmed) {
-                    plain_suspicious = true;
-                    decoded_strings.push(DecodedString {
-                        encoding: "int_array".to_string(),
-                        raw_preview: format!("int[{}]", int_buf.len()),
-                        suspicious: true,
-                        decoded: trimmed,
-                        class_name: internal_name.clone(),
-                        method_name: Some(method_name.clone()),
-                    });
-                }
-            }
-            if !plain_suspicious {
-                if let Some((key, decoded)) = try_bruteforce_single_byte_xor(&int_buf) {
-                    decoded_strings.push(DecodedString {
-                        encoding: format!("int_array+xor_0x{:02x}", key),
-                        raw_preview: format!("int[{}]", int_buf.len()),
-                        suspicious: true,
-                        decoded,
-                        class_name: internal_name.clone(),
-                        method_name: Some(method_name.clone()),
-                    });
-                }
-            }
-        }
-
-        // Flush reconstructed char[] array (plain text AND single-byte XOR recovery)
-        if char_buf.len() >= 5 {
-            let mut plain_suspicious = false;
-            if let Ok(text) = String::from_utf16(&char_buf) {
-                let printable = text
-                    .chars()
-                    .filter(|c| c.is_ascii_graphic() || *c == ' ')
-                    .count();
-                if printable * 100 / text.chars().count().max(1) >= 90 {
-                    let trimmed = text.trim().to_string();
-                    if trimmed.len() >= 6 {
-                        plain_suspicious = is_suspicious_decoded(&trimmed);
-                        decoded_strings.push(DecodedString {
-                            encoding: "char_array".to_string(),
-                            raw_preview: format!("char[{}]", char_buf.len()),
-                            suspicious: plain_suspicious,
-                            decoded: trimmed,
-                            class_name: internal_name.clone(),
-                            method_name: Some(method_name.clone()),
-                        });
-                    }
-                }
-            }
-            if !plain_suspicious && char_buf.iter().all(|&c| c <= 0xFF) {
-                let low_bytes: Vec<u8> = char_buf.iter().map(|&c| c as u8).collect();
-                if let Some((key, decoded)) = try_bruteforce_single_byte_xor(&low_bytes) {
-                    decoded_strings.push(DecodedString {
-                        encoding: format!("char_array+xor_0x{:02x}", key),
-                        raw_preview: format!("char[{}]", char_buf.len()),
-                        suspicious: true,
-                        decoded,
-                        class_name: internal_name.clone(),
-                        method_name: Some(method_name.clone()),
-                    });
-                }
-            }
-        }
+        // Flush any remaining reconstructed byte[] / int[] / char[] buffers
+        flush_array_buffers(
+            &mut byte_buf,
+            &mut int_buf,
+            &mut char_buf,
+            has_xor_ops,
+            &internal_name,
+            &method_name,
+            &mut decoded_strings,
+        );
 
         // Fold StringBuilder / String.concat chunks
         if sb_chunks.len() >= 2 {
@@ -490,6 +434,7 @@ pub fn parse_class_bytes(
             bitwise_ops,
             array_ops,
             has_backward_branch,
+            pre_super_invokestatic,
         });
     }
 
@@ -777,4 +722,115 @@ fn format_loadable(l: &Loadable<'_>) -> String {
         Loadable::MethodType(t) => format!("MethodType({})", t),
         Loadable::Dynamic(d) => format!("Dynamic({})", d.name_and_type.name),
     }
+}
+
+fn flush_array_buffers(
+    byte_buf: &mut Vec<u8>,
+    int_buf: &mut Vec<u8>,
+    char_buf: &mut Vec<u16>,
+    has_xor_ops: bool,
+    internal_name: &str,
+    method_name: &str,
+    decoded_strings: &mut Vec<DecodedString>,
+) {
+    // 1. Flush reconstructed byte[] array (plain text AND single-byte XOR recovery)
+    if byte_buf.len() >= 5 {
+        let mut plain_suspicious = false;
+        if let Some(trimmed) = printable_bytes(byte_buf) {
+            plain_suspicious = is_suspicious_decoded(&trimmed);
+            if trimmed.len() >= 6 && (plain_suspicious || !has_xor_ops) {
+                decoded_strings.push(DecodedString {
+                    encoding: "byte_array".to_string(),
+                    raw_preview: format!("byte[{}]", byte_buf.len()),
+                    suspicious: plain_suspicious,
+                    decoded: trimmed,
+                    class_name: internal_name.to_string(),
+                    method_name: Some(method_name.to_string()),
+                });
+            }
+        }
+        if !plain_suspicious {
+            if let Some((key, decoded)) = try_bruteforce_single_byte_xor(byte_buf) {
+                decoded_strings.push(DecodedString {
+                    encoding: format!("byte_array+xor_0x{:02x}", key),
+                    raw_preview: format!("byte[{}]", byte_buf.len()),
+                    suspicious: true,
+                    decoded,
+                    class_name: internal_name.to_string(),
+                    method_name: Some(method_name.to_string()),
+                });
+            }
+        }
+    }
+    byte_buf.clear();
+
+    // 2. Flush reconstructed int[] array (plain ASCII AND XOR encrypted)
+    if int_buf.len() >= 5 {
+        let mut plain_suspicious = false;
+        if let Some(trimmed) = printable_bytes(int_buf) {
+            if trimmed.len() >= 6 && is_suspicious_decoded(&trimmed) {
+                plain_suspicious = true;
+                decoded_strings.push(DecodedString {
+                    encoding: "int_array".to_string(),
+                    raw_preview: format!("int[{}]", int_buf.len()),
+                    suspicious: true,
+                    decoded: trimmed,
+                    class_name: internal_name.to_string(),
+                    method_name: Some(method_name.to_string()),
+                });
+            }
+        }
+        if !plain_suspicious {
+            if let Some((key, decoded)) = try_bruteforce_single_byte_xor(int_buf) {
+                decoded_strings.push(DecodedString {
+                    encoding: format!("int_array+xor_0x{:02x}", key),
+                    raw_preview: format!("int[{}]", int_buf.len()),
+                    suspicious: true,
+                    decoded,
+                    class_name: internal_name.to_string(),
+                    method_name: Some(method_name.to_string()),
+                });
+            }
+        }
+    }
+    int_buf.clear();
+
+    // 3. Flush reconstructed char[] array (plain text AND single-byte XOR recovery)
+    if char_buf.len() >= 5 {
+        let mut plain_suspicious = false;
+        if let Ok(text) = String::from_utf16(char_buf) {
+            let printable = text
+                .chars()
+                .filter(|c| c.is_ascii_graphic() || *c == ' ')
+                .count();
+            if printable * 100 / text.chars().count().max(1) >= 90 {
+                let trimmed = text.trim().to_string();
+                if trimmed.len() >= 6 {
+                    plain_suspicious = is_suspicious_decoded(&trimmed);
+                    decoded_strings.push(DecodedString {
+                        encoding: "char_array".to_string(),
+                        raw_preview: format!("char[{}]", char_buf.len()),
+                        suspicious: plain_suspicious,
+                        decoded: trimmed,
+                        class_name: internal_name.to_string(),
+                        method_name: Some(method_name.to_string()),
+                    });
+                }
+            }
+        }
+        if !plain_suspicious && char_buf.iter().all(|&c| c <= 0xFF) {
+            let low_bytes: Vec<u8> = char_buf.iter().map(|&c| c as u8).collect();
+            if let Some((key, decoded)) = try_bruteforce_single_byte_xor(&low_bytes) {
+                decoded_strings.push(DecodedString {
+                    encoding: format!("char_array+xor_0x{:02x}", key),
+                    raw_preview: format!("char[{}]", char_buf.len()),
+                    suspicious: true,
+                    decoded,
+                    class_name: internal_name.to_string(),
+                    method_name: Some(method_name.to_string()),
+                });
+            }
+        }
+    }
+    char_buf.clear();
 }

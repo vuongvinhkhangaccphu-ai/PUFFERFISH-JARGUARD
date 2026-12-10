@@ -38,7 +38,7 @@ use crate::models::{
 };
 use crate::raw_class::{inspect_raw_class_anomalies, parse_class_fallback};
 use crate::rules::evaluate_classes;
-use crate::zip_audit::{audit_resource_integrity, audit_zip_structure};
+use crate::zip_audit::{audit_resource_integrity, audit_zip_structure_with_context};
 
 pub use crate::dsl::CustomRule;
 pub use crate::fingerprint::{SignatureDatabase, SignatureMatchReport};
@@ -219,17 +219,7 @@ pub fn scan_jar_bytes_with_progress<F: Fn(usize, usize) + Sync>(
     let mut warnings: Vec<String> = Vec::new();
     let mut resource_count = 0usize;
 
-    // 1. Raw ZIP structural & parser-differential audit
-    for z in audit_zip_structure(bytes) {
-        artifacts.push(ArchiveArtifact {
-            kind: format!("zip_anomaly:{}", z.kind),
-            entry_name: z.entry_name,
-            detail: z.detail,
-            in_shaded: false,
-        });
-    }
-
-    // 2. Recursive ZIP / Multi-Release / Nested JAR / Resource Integrity extraction
+    // 1. Recursive ZIP / Multi-Release / Nested JAR / Resource Integrity extraction
     let total_entries = extract_archive_recursive(
         bytes,
         "",
@@ -259,6 +249,16 @@ pub fn scan_jar_bytes_with_progress<F: Fn(usize, usize) + Sync>(
         .entrypoint
         .as_deref()
         .map(|s| s.replace('.', "/"));
+
+    // 2. Raw ZIP structural, parser-differential, homoglyph, MRJAR, & timestamp-skew audit
+    for z in audit_zip_structure_with_context(bytes, entrypoint_internal.as_deref()) {
+        artifacts.push(ArchiveArtifact {
+            kind: format!("zip_anomaly:{}", z.kind),
+            entry_name: z.entry_name,
+            detail: z.detail,
+            in_shaded: false,
+        });
+    }
 
     // 3. Parse all .class files in parallel; fallback to raw_class parser on malformed attributes!
     let total_raw_classes = raw_classes.len();
@@ -416,6 +416,7 @@ pub fn scan_jar_bytes_with_progress<F: Fn(usize, usize) + Sync>(
         &classes,
         &artifacts,
         &plugin_name,
+        entrypoint_internal.as_deref(),
         &sha256,
         allowlist,
         opts.custom_rules,
@@ -555,7 +556,28 @@ fn extract_archive_recursive(
             MAX_ENTRY_BYTES
         };
 
-        if entry.size() == 0 || entry.size() > max_read {
+        // Check 0-byte worm/infection marker files BEFORE skipping 0-byte entries
+        if entry.size() == 0 {
+            let base_file = lower_name.rsplit('/').next().unwrap_or(&lower_name);
+            let is_worm_marker = matches!(
+                base_file,
+                ".gitkeep_" | ".__v3_" | "__v3_" | ".hostflow" | ".skyrage" | ".fractureiser"
+            ) || (base_file.starts_with(".gitkeep") && base_file != ".gitkeep");
+            if is_worm_marker {
+                artifacts.push(ArchiveArtifact {
+                    kind: "worm_zero_byte_marker".to_string(),
+                    entry_name: full_name.clone(),
+                    detail: format!(
+                        "Zero-byte JAR worm infection marker '{}' detected (known l/M/x / Hostflow marker)",
+                        full_name
+                    ),
+                    in_shaded: false,
+                });
+            }
+            continue;
+        }
+
+        if entry.size() > max_read {
             continue;
         }
 

@@ -400,6 +400,7 @@ pub fn parse_class_fallback(
                 bitwise_ops,
                 array_ops: 0,
                 has_backward_branch: false,
+                pre_super_invokestatic: Vec::new(),
             });
         }
     }

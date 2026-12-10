@@ -93,8 +93,16 @@ struct LfhHeader {
 }
 
 /// Audit raw ZIP/JAR bytes for parser differentials, polyglot headers, duplicate entries,
-/// LFH/CDH mismatches, fake encryption flags, trailing-slash class names, and EOCD tampering.
+/// LFH/CDH mismatches, fake encryption flags, trailing-slash class names, homoglyph entries,
+/// bogus MRJAR versions, EOCD tampering, and Central Directory timestamp skew.
 pub fn audit_zip_structure(bytes: &[u8]) -> Vec<ZipAnomaly> {
+    audit_zip_structure_with_context(bytes, None)
+}
+
+pub fn audit_zip_structure_with_context(
+    bytes: &[u8],
+    entrypoint_internal: Option<&str>,
+) -> Vec<ZipAnomaly> {
     let mut anomalies: Vec<ZipAnomaly> = Vec::new();
     if bytes.len() < 22 {
         return anomalies;
@@ -190,6 +198,8 @@ pub fn audit_zip_structure(bytes: &[u8]) -> Vec<ZipAnomaly> {
     let mut seen_names: HashMap<String, usize> = HashMap::new();
     let mut reported_duplicates: HashSet<String> = HashSet::new();
     let mut cd_lfh_comp_sizes: HashMap<usize, u32> = HashMap::new();
+    let mut class_timestamps: Vec<(String, u32, String)> = Vec::new();
+    let mut reported_invalid_mrjar: HashSet<String> = HashSet::new();
 
     while pos + 46 <= cd_end && entry_count < MAX_AUDIT_ENTRIES {
         if &bytes[pos..pos + 4] != SIG_CDH {
@@ -198,6 +208,8 @@ pub fn audit_zip_structure(bytes: &[u8]) -> Vec<ZipAnomaly> {
         entry_count += 1;
 
         let cd_flags = read_u16_le(bytes, pos + 8);
+        let _cd_mod_time = read_u16_le(bytes, pos + 12);
+        let cd_mod_date = read_u16_le(bytes, pos + 14);
         let cd_crc32 = read_u32_le(bytes, pos + 16);
         let cd_comp_size = read_u32_le(bytes, pos + 20);
         let cd_uncomp_size = read_u32_le(bytes, pos + 24);
@@ -224,6 +236,55 @@ pub fn audit_zip_structure(bytes: &[u8]) -> Vec<ZipAnomaly> {
         let cd_lower = cd_name.to_ascii_lowercase();
         let is_trailing_slash_class = is_trailing_slash_class_name(&cd_lower);
         let is_class_like = cd_lower.ends_with(".class") || is_trailing_slash_class;
+
+        // Track DOS modification date for .class entries (used for post-build injection timestamp skew)
+        if is_class_like {
+            if let Some((days, date_str)) = decode_dos_date(cd_mod_date) {
+                class_timestamps.push((cd_name.clone(), days, date_str));
+            }
+        }
+
+        // 3a-0. Homoglyph / Cyrillic spoofed .class name (e.g. module-info.clаss with U+0430)
+        if !is_class_like && !cd_name.is_ascii() && is_homoglyph_class_name(&cd_name) {
+            push_capped(
+                &mut anomalies,
+                ZipAnomaly {
+                    kind: "homoglyph_class_entry".to_string(),
+                    entry_name: cd_name.clone(),
+                    detail: format!(
+                        "Entry '{}' uses non-ASCII homoglyph characters to impersonate a .class file",
+                        cd_name
+                    ),
+                    severity_hint: "High",
+                },
+            );
+        }
+
+        // 3a-1. Impossible/bogus Multi-Release JAR version (e.g. META-INF/versions/38/...)
+        if let Some(rest) = cd_lower.strip_prefix("meta-inf/versions/") {
+            if let Some(ver_seg) = rest.split('/').next() {
+                if !ver_seg.is_empty() {
+                    let invalid_ver = match ver_seg.parse::<u32>() {
+                        Ok(v) => !(9..=26).contains(&v),
+                        Err(_) => true,
+                    };
+                    if invalid_ver && reported_invalid_mrjar.insert(ver_seg.to_string()) {
+                        push_capped(
+                            &mut anomalies,
+                            ZipAnomaly {
+                                kind: "invalid_mrjar_version".to_string(),
+                                entry_name: cd_name.clone(),
+                                detail: format!(
+                                    "Multi-Release JAR entry '{}' declares impossible Java version '{}' (expected 9..26)",
+                                    cd_name, ver_seg
+                                ),
+                                severity_hint: "High",
+                            },
+                        );
+                    }
+                }
+            }
+        }
 
         // 3a. Trailing-slash class entry evasion (*.class/)
         if is_trailing_slash_class {
@@ -485,6 +546,9 @@ pub fn audit_zip_structure(bytes: &[u8]) -> Vec<ZipAnomaly> {
             lfh_pos = next_pos;
         }
     }
+
+    // 4b. Central Directory timestamp skew check (detects post-build worm injection / trojanized leaks)
+    detect_timestamp_skew(&class_timestamps, entrypoint_internal, &mut anomalies);
 
     anomalies
 }
@@ -903,4 +967,154 @@ fn read_u32_le(bytes: &[u8], offset: usize) -> u32 {
         bytes[offset + 2],
         bytes[offset + 3],
     ])
+}
+
+/// Decodes a 16-bit MS-DOS modification date into an approximate monotonic day counter
+/// since 1980-01-01 and a formatted `YYYY-MM-DD` string.
+fn decode_dos_date(dos_date: u16) -> Option<(u32, String)> {
+    if dos_date == 0 {
+        return None;
+    }
+    let day = (dos_date & 0x1F) as u32;
+    let month = ((dos_date >> 5) & 0x0F) as u32;
+    let year_offset = ((dos_date >> 9) & 0x7F) as u32;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let year = 1980 + year_offset;
+    let approx_days = year_offset * 365 + (year_offset / 4) + (month - 1) * 30 + day;
+    Some((approx_days, format!("{:04}-{:02}-{:02}", year, month, day)))
+}
+
+/// Folds common Cyrillic/Greek/Unicode confusables into ASCII lowercase to catch
+/// spoofed `.class` entries like `module-info.clаss` (Cyrillic `а` U+0430).
+fn fold_confusable_ascii(ch: char) -> char {
+    match ch {
+        '\u{0430}' | '\u{0410}' | '\u{03B1}' | '\u{0391}' => 'a', // а, А, α, Α
+        '\u{0441}' | '\u{0421}' | '\u{03F2}' | '\u{03F9}' => 'c', // с, С, ϲ, Ϲ
+        '\u{0435}' | '\u{0415}' | '\u{03B5}' | '\u{0395}' => 'e', // е, Е, ε, Ε
+        '\u{043E}' | '\u{041E}' | '\u{03BF}' | '\u{039F}' => 'o', // о, О, ο, Ο
+        '\u{0440}' | '\u{0420}' | '\u{03C1}' | '\u{03A1}' => 'p', // р, Р, ρ, Ρ
+        '\u{0455}' | '\u{0405}' => 's',                           // ѕ, Ѕ
+        '\u{0456}' | '\u{0406}' | '\u{04CF}' | '\u{217C}' | '\u{2160}' => 'l', // і, І, ӏ, ⅼ, Ⅰ
+        '\u{0445}' | '\u{0425}' | '\u{03C7}' | '\u{03A7}' => 'x', // х, Х, χ, Χ
+        other => other.to_ascii_lowercase(),
+    }
+}
+
+fn is_homoglyph_class_name(entry_name: &str) -> bool {
+    let trimmed = entry_name.trim_end_matches('/');
+    let folded: String = trimmed.chars().map(fold_confusable_ascii).collect();
+    folded.ends_with(".class")
+}
+
+fn is_short_obfuscated_class_entry(entry_name: &str) -> bool {
+    let clean = entry_name.trim_end_matches('/').trim_end_matches(".class");
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.is_empty() {
+        return false;
+    }
+    if parts.len() == 1 {
+        let base = parts[0].split('$').next().unwrap_or(parts[0]);
+        return !base.is_empty() && base.len() <= 3;
+    }
+    let pkg_parts = &parts[..parts.len() - 1];
+    let cls_base = parts
+        .last()
+        .copied()
+        .unwrap_or("")
+        .split('$')
+        .next()
+        .unwrap_or("");
+    let all_short_pkg = pkg_parts.iter().all(|seg| !seg.is_empty() && seg.len() <= 2);
+    all_short_pkg && !cls_base.is_empty() && cls_base.len() <= 3
+}
+
+fn detect_timestamp_skew(
+    class_timestamps: &[(String, u32, String)],
+    entrypoint_internal: Option<&str>,
+    anomalies: &mut Vec<ZipAnomaly>,
+) {
+    if class_timestamps.len() < 6 {
+        return;
+    }
+    let mut freq: HashMap<u32, (usize, &str)> = HashMap::new();
+    for (_, days, date_str) in class_timestamps {
+        let entry = freq.entry(*days).or_insert((0, date_str.as_str()));
+        entry.0 += 1;
+    }
+    let Some((&modal_days, &(modal_count, modal_date_str))) =
+        freq.iter().max_by_key(|(_, (cnt, _))| *cnt)
+    else {
+        return;
+    };
+    // Require a clear build-date baseline (>= 50% of classes built on the same date)
+    if modal_count * 100 < class_timestamps.len() * 50 {
+        return;
+    }
+
+    let ep_entry = entrypoint_internal.map(|ep| format!("{}.class", ep.replace('.', "/")));
+    let newer: Vec<&(String, u32, String)> = class_timestamps
+        .iter()
+        .filter(|(_, days, _)| *days >= modal_days.saturating_add(1))
+        .collect();
+
+    if newer.is_empty() || newer.len() > 30 || newer.len() * 4 > class_timestamps.len() {
+        return;
+    }
+
+    let mut has_entrypoint = false;
+    let mut short_obf_hits: Vec<&str> = Vec::new();
+    for (name, _, _) in &newer {
+        let clean_name = name.trim_end_matches('/');
+        if let Some(ref ep) = ep_entry {
+            if clean_name == ep {
+                has_entrypoint = true;
+            }
+        }
+        if is_short_obfuscated_class_entry(clean_name) {
+            short_obf_hits.push(clean_name);
+        }
+    }
+
+    if has_entrypoint || !short_obf_hits.is_empty() {
+        let max_newer_date = newer
+            .iter()
+            .max_by_key(|(_, d, _)| *d)
+            .map(|(_, _, s)| s.as_str())
+            .unwrap_or("unknown");
+        let sample_names: Vec<&str> = newer
+            .iter()
+            .take(5)
+            .map(|(n, _, _)| n.as_str())
+            .collect();
+        let sev = if has_entrypoint && !short_obf_hits.is_empty() {
+            "Critical"
+        } else {
+            "High"
+        };
+        push_capped(
+            anomalies,
+            ZipAnomaly {
+                kind: "zip_timestamp_skew".to_string(),
+                entry_name: sample_names
+                    .first()
+                    .copied()
+                    .unwrap_or("<archive>")
+                    .to_string(),
+                detail: format!(
+                    "Post-build ZIP timestamp skew: baseline={} ({}/{} classes) vs {} newer class(es) up to {} [entrypoint={}, short_obf={}]: {}",
+                    modal_date_str,
+                    modal_count,
+                    class_timestamps.len(),
+                    newer.len(),
+                    max_newer_date,
+                    has_entrypoint,
+                    short_obf_hits.len(),
+                    sample_names.join(", ")
+                ),
+                severity_hint: sev,
+            },
+        );
+    }
 }

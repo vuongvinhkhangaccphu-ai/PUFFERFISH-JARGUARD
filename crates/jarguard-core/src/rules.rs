@@ -86,6 +86,10 @@ const MALWARE_IOC_DOMAINS: &[(&str, &str)] = &[
     ("hostflow", "Hostflow Malware Signature"),
     ("fractureiser", "Fractureiser Malware Signature"),
     ("dev.neko", "Fractureiser Persistence Marker"),
+    ("l/m/x", "l/M/x Minecraft JAR Worm"),
+    ("__v3_", "Minecraft JAR Worm __v3_ Marker"),
+    ("black-minecraft.com", "Known Leaked Plugin Malware Source"),
+    ("directleaks", "Known Leaked Plugin Source"),
 ];
 
 const PERSISTENCE_OR_SHELL_PATTERNS: &[(&str, &str)] = &[
@@ -193,10 +197,12 @@ fn make_finding(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn evaluate_classes(
     classes: &[ClassDetail],
     artifacts: &[ArchiveArtifact],
     plugin_name: &str,
+    entrypoint_internal: Option<&str>,
     file_sha256: &str,
     allowlist: &AllowlistConfig,
     custom_rules: &[CustomRule],
@@ -252,6 +258,33 @@ pub fn evaluate_classes(
                 .iter()
                 .any(|s| s.eq_ignore_ascii_case("SHA-256") || s.eq_ignore_ascii_case("SHA256"))
     });
+    // Precompute whether ANY primary class has non-network sensitive capabilities
+    // so alphabetical class ordering (e.g. a/Decryptor before z/Loader) never skews severity.
+    let precomputed_non_network_cap = classes.iter().filter(|c| !c.is_shaded).any(|c| {
+        c.methods.iter().any(|m| {
+            m.is_native
+                || m.calls.iter().any(|call| {
+                    let owner = call.owner.as_str();
+                    let name = call.name.as_str();
+                    (owner == "java/lang/Runtime" && name == "exec")
+                        || owner == "java/lang/ProcessBuilder"
+                        || owner == "javax/script/ScriptEngineManager"
+                        || owner == "java/awt/Desktop"
+                        || owner == "java/net/URLClassLoader"
+                        || name == "defineClass"
+                        || name == "defineHiddenClass"
+                        || name == "defineAnonymousClass"
+                        || owner == "sun/misc/Unsafe"
+                        || owner == "java/lang/instrument/Instrumentation"
+                        || name == "setOp"
+                        || name == "dispatchCommand"
+                        || owner == "java/util/jar/JarOutputStream"
+                        || owner == "java/util/zip/ZipOutputStream"
+                        || (owner == "java/lang/System"
+                            && (name == "load" || name == "loadLibrary"))
+                })
+        })
+    });
 
     // Count primary call fan-in for string decryptor detection
     let mut call_fan_in: HashMap<(String, String, String), usize> = HashMap::new();
@@ -306,7 +339,7 @@ pub fn evaluate_classes(
     let mut jar_primary_obfuscated_classes = 0usize;
     let mut jar_has_raw_socket = false;
     let mut jar_has_os_exec = false;
-    let mut jar_has_non_network_cap = false;
+    let mut jar_has_non_network_cap = precomputed_non_network_cap;
 
     let mut push_finding = |findings: &mut Vec<Finding>, mut f: Finding| {
         let key = f.dedup_key();
@@ -326,6 +359,76 @@ pub fn evaluate_classes(
     // 0. Evaluate ZIP differential, steganography, resource integrity & fallback parse artifacts
     for art in artifacts {
         if let Some(zkind) = art.kind.strip_prefix("zip_anomaly:") {
+            if zkind == "zip_timestamp_skew" {
+                let is_crit = art.detail.contains("[entrypoint=true,")
+                    && !art.detail.contains("short_obf=0]");
+                let sev = if is_crit {
+                    Severity::Critical
+                } else {
+                    Severity::High
+                };
+                push_finding(
+                    &mut findings,
+                    make_finding(
+                        "ZIP_TIMESTAMP_SKEW",
+                        "Archive Evasion",
+                        sev,
+                        if is_crit { 48 } else { 32 },
+                        "Phát hiện lệch thời gian sửa đổi (Timestamp Skew) trong ZIP Central Directory",
+                        "ZIP Central Directory timestamp skew indicates post-build class injection",
+                        "Một nhóm nhỏ class (gồm entrypoint hoặc package tên ngắn bị làm rối) có ngày sửa mới hơn hẳn ngày build gốc của toàn bộ JAR — dấu hiệu tiêm worm hoặc bản leak bị chèn mã độc.",
+                        "A small subset of classes (including entrypoint or short obfuscated package) has a modification date significantly newer than the JAR build baseline — strong indicator of post-build worm injection or trojanized leak.",
+                        art.entry_name.clone(),
+                        None,
+                        art.detail.clone(),
+                        false,
+                        None,
+                    ),
+                );
+                continue;
+            }
+            if zkind == "homoglyph_class_entry" {
+                push_finding(
+                    &mut findings,
+                    make_finding(
+                        "ZIP_HOMOGLYPH_CLASS",
+                        "Archive Evasion",
+                        Severity::High,
+                        35,
+                        "Tên tệp .class giả mạo bằng ký tự Unicode/Cyrillic (Homoglyph)",
+                        "Spoofed .class entry using non-ASCII Cyrillic/Unicode homoglyphs",
+                        "Tệp trong JAR dùng ký tự giống chữ Latin (như chữ 'а' tiếng Nga U+0430 trong module-info.clаss) để qua mặt bộ lọc đuôi .class thông thường.",
+                        "Archive entry uses Unicode/Cyrillic lookalike characters (e.g. Cyrillic 'а' U+0430 in module-info.clаss) to evade ASCII .class extension filters.",
+                        art.entry_name.clone(),
+                        None,
+                        art.detail.clone(),
+                        false,
+                        None,
+                    ),
+                );
+                continue;
+            }
+            if zkind == "invalid_mrjar_version" {
+                push_finding(
+                    &mut findings,
+                    make_finding(
+                        "ZIP_INVALID_MRJAR_VERSION",
+                        "Archive Evasion",
+                        Severity::High,
+                        32,
+                        "Khai báo phiên bản Java ảo trong META-INF/versions/",
+                        "Impossible Java version declared in META-INF/versions/ (MRJAR evasion)",
+                        "JAR chứa thư mục META-INF/versions/<N> với phiên bản Java không tồn tại (ví dụ 38) — kỹ thuật giấu payload thường gặp trong plugin leak bị cài mã độc.",
+                        "Archive declares a nonexistent Java version under META-INF/versions/<N> (e.g. 38) — a common payload-hiding trick in trojanized leaked plugins.",
+                        art.entry_name.clone(),
+                        None,
+                        art.detail.clone(),
+                        false,
+                        None,
+                    ),
+                );
+                continue;
+            }
             let sev = match zkind {
                 "trailing_slash_class"
                 | "lfh_cdh_name_mismatch"
@@ -406,6 +509,26 @@ pub fn evaluate_classes(
         }
 
         match art.kind.as_str() {
+            "worm_zero_byte_marker" => {
+                push_finding(
+                    &mut findings,
+                    make_finding(
+                        "WORM_ZERO_BYTE_MARKER",
+                        "Malware Family",
+                        Severity::Critical,
+                        55,
+                        "Phát hiện tệp đánh dấu lây nhiễm 0 byte của worm JAR",
+                        "Zero-byte JAR worm infection marker detected",
+                        "Tệp rỗng (0 byte) như .gitkeep_ hoặc .__v3_ được các dòng worm Minecraft (l/M/x, Hostflow) tạo ra để đánh dấu JAR đã bị nhiễm.",
+                        "Zero-byte marker file (e.g. .gitkeep_ or .__v3_) dropped by Minecraft JAR worms (l/M/x, Hostflow) to mark already-infected archives.",
+                        art.entry_name.clone(),
+                        None,
+                        art.detail.clone(),
+                        false,
+                        None,
+                    ),
+                );
+            }
             "class_parse_error_fallback" => {
                 push_finding(
                     &mut findings,
@@ -891,11 +1014,15 @@ pub fn evaluate_classes(
             );
         }
 
-        // Known Fractureiser/Hostflow/Skyrage class name patterns
+        // Known Fractureiser/Hostflow/Skyrage/l/M/x class name patterns
+        let cls_lower = cls.name.to_ascii_lowercase();
         if cls.name == "b1"
             || cls.name.ends_with("/b1")
-            || cls.name.contains("skyrage")
-            || cls.name.contains("hostflow")
+            || cls_lower == "l/m/x"
+            || cls_lower.starts_with("l/m/")
+            || cls_lower.contains("__v3_")
+            || cls_lower.contains("skyrage")
+            || cls_lower.contains("hostflow")
         {
             push_finding(
                 &mut findings,
@@ -918,8 +1045,45 @@ pub fn evaluate_classes(
         }
 
         // Inspect all methods in this class
+        let is_entrypoint_class = entrypoint_internal
+            .map(|ep| ep == cls.name)
+            .unwrap_or(false);
+
         for method in &cls.methods {
             let mname = method.name.clone();
+
+            // ENTRYPOINT_PRE_SUPER_INIT_HOOK:
+            // Universal bytecode-worm detector: if the plugin entrypoint's <init> calls
+            // an invokestatic in a foreign package BEFORE invokespecial super.<init>(),
+            // that is the exact signature of Hostflow / l/M/x / JAR-infector bytecode injection.
+            if is_entrypoint_class
+                && mname == "<init>"
+                && !method.pre_super_invokestatic.is_empty()
+            {
+                for target_sig in &method.pre_super_invokestatic {
+                    let target_owner = target_sig.split('.').next().unwrap_or("");
+                    if is_foreign_pre_super_hook(&cls.name, target_owner) {
+                        push_finding(
+                            &mut findings,
+                            make_finding(
+                                "ENTRYPOINT_PRE_SUPER_INIT_HOOK",
+                                "Malware Family",
+                                Severity::Critical,
+                                55,
+                                "Phát hiện móc tiêm mã độc trước super.<init>() tại class Entrypoint",
+                                "Pre-super.<init>() static hook injected into plugin entrypoint",
+                                "Hàm khởi tạo <init> của class chính (entrypoint) gọi invokestatic sang một package lạ ngay trước invokespecial super.<init>() — dấu hiệu đặc trưng của worm tiêm bytecode vào JAR (Hostflow / l/M/x / biến thể mới).",
+                                "Plugin entrypoint constructor <init> invokes a static method in a foreign package before calling super.<init>() — the hallmark bytecode-injection pattern of Minecraft JAR worms (Hostflow / l/M/x / variants).",
+                                cls.name.clone(),
+                                Some(mname.clone()),
+                                format!("pre-super invokestatic -> {}", target_sig),
+                                false,
+                                None,
+                            ),
+                        );
+                    }
+                }
+            }
             let method_sig_context = format!(
                 "{} {} {}",
                 method.name,
@@ -2550,4 +2714,45 @@ fn truncate_evidence(s: &str, max_len: usize) -> String {
         let clipped: String = cleaned.chars().take(max_len.saturating_sub(3)).collect();
         format!("{}...", clipped)
     }
+}
+
+/// Returns true when an `invokestatic` executed inside the plugin entrypoint's `<init>`
+/// BEFORE `invokespecial super.<init>()` targets a foreign package (worm bytecode-injection hook).
+fn is_foreign_pre_super_hook(entrypoint: &str, target_owner: &str) -> bool {
+    if target_owner.is_empty() || target_owner == entrypoint {
+        return false;
+    }
+    const ALLOWED_PREFIXES: &[&str] = &[
+        "java/",
+        "javax/",
+        "kotlin/",
+        "kotlinx/",
+        "scala/",
+        "org/bukkit/",
+        "io/papermc/",
+        "net/minecraft/",
+        "net/kyori/",
+        "org/slf4j/",
+        "com/google/",
+        "org/apache/",
+        "net/md_5/",
+        "com/velocitypowered/",
+        "net/fabricmc/",
+        "net/minecraftforge/",
+        "net/neoforged/",
+    ];
+    if ALLOWED_PREFIXES.iter().any(|p| target_owner.starts_with(p)) {
+        return false;
+    }
+
+    let ep_parts: Vec<&str> = entrypoint.split('/').collect();
+    let tgt_parts: Vec<&str> = target_owner.split('/').collect();
+    if ep_parts.len() >= 3 && tgt_parts.len() >= 3 {
+        if ep_parts[0] == tgt_parts[0] && ep_parts[1] == tgt_parts[1] {
+            return false;
+        }
+    } else if ep_parts.len() >= 2 && tgt_parts.len() >= 2 && ep_parts[0] == tgt_parts[0] {
+        return false;
+    }
+    true
 }
