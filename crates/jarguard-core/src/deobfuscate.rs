@@ -381,13 +381,9 @@ fn try_decode_hex(s: &str) -> Option<String> {
         let parts: Vec<&str> = s.split("\\x").collect();
         if parts.len() >= 5 {
             for p in &parts[1..] {
-                if p.len() >= 2 {
-                    if let Ok(b) = u8::from_str_radix(&p[..2], 16) {
-                        bytes.push(b);
-                    } else {
-                        return None;
-                    }
-                }
+                let hex_pair = p.get(..2)?;
+                let b = u8::from_str_radix(hex_pair, 16).ok()?;
+                bytes.push(b);
             }
             return is_printable_text(&bytes);
         }

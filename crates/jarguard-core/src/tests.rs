@@ -1742,3 +1742,35 @@ require_calls = ["com/evil/CustomSink.trigger:()V"]
         report_v2.findings
     );
 }
+
+#[test]
+fn scenario_18_multibyte_utf8_ldc_string_no_panic() {
+    let plugin_yml = b"name: Utf8Plugin\nversion: 1.0.0\nmain: com.example.Utf8Main\n".to_vec();
+    let mut main_cls = TestClassBuilder::new("com/example/Utf8Main", "java/lang/Object");
+    // Place 3-byte UTF-8 character 'ệ' across byte index 77 (bytes 76..79) and include a malformed \x + multibyte sequence
+    let long_vi = format!("{}ệ thông báo tiếng Việt dài hơn 80 ký tự trong plugin Minecraft", "a".repeat(76));
+    let tricky_hex = "\\xệ\\x41\\x42\\x43\\x44\\x45";
+    main_cls.add_method("onEnable", "()V", &[&long_vi, tricky_hex], &[]);
+
+    let jar = build_jar(&[
+        ("plugin.yml", plugin_yml),
+        ("com/example/Utf8Main.class", main_cls.build()),
+    ]);
+
+    let report = scan_jar_bytes(
+        &jar,
+        "Utf8Plugin.jar",
+        "Utf8Plugin.jar",
+        &AllowlistConfig::default(),
+    )
+    .expect("scanning jar with multibyte UTF-8 ldc strings must not panic");
+
+    assert_eq!(report.classes.len(), 1);
+    assert!(
+        report.classes[0]
+            .methods
+            .iter()
+            .any(|m| m.disassembly.iter().any(|line| line.contains("ldc"))),
+        "Expected formatted ldc disassembly for multibyte UTF-8 string"
+    );
+}

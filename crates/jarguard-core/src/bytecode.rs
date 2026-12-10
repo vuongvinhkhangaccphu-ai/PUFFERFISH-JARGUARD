@@ -758,8 +758,9 @@ fn format_loadable(l: &Loadable<'_>) -> String {
     match l {
         Loadable::LiteralConstant(LiteralConstant::String(s)) => {
             let clean = s.replace('\n', "\\n").replace('\r', "\\r");
-            if clean.len() > 80 {
-                format!("\"{}...\"", &clean[..77])
+            if clean.chars().count() > 80 {
+                let truncated: String = clean.chars().take(77).collect();
+                format!("\"{}...\"", truncated)
             } else {
                 format!("\"{}\"", clean)
             }
