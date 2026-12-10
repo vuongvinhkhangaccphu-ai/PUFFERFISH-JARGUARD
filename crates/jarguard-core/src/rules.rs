@@ -990,6 +990,15 @@ pub fn evaluate_classes(
                 );
             }
             let boosted = class_has_xor || class_has_suspicious_decoded || cls.entropy >= 5.2;
+            let bsm_evidence = if cls.custom_indy_bootstraps.len() > 5 {
+                format!(
+                    "{} (+{} more)",
+                    cls.custom_indy_bootstraps[..5].join(", "),
+                    cls.custom_indy_bootstraps.len() - 5
+                )
+            } else {
+                cls.custom_indy_bootstraps.join(", ")
+            };
             push_finding(
                 &mut findings,
                 make_finding(
@@ -1007,7 +1016,7 @@ pub fn evaluate_classes(
                     "Uses non-JDK invokedynamic bootstrap methods — commonly employed by heavy obfuscators (ZKM, Stringer, Paramorphism) to hide API calls.",
                     cls.name.clone(),
                     None,
-                    cls.custom_indy_bootstraps.join(", "),
+                    bsm_evidence,
                     in_shaded,
                     shaded_lib.clone(),
                 ),

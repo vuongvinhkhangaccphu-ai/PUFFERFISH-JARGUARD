@@ -1982,3 +1982,127 @@ fn scenario_20_newarray_flush_separates_consecutive_byte_arrays() {
         report.decoded_strings
     );
 }
+
+#[test]
+fn scenario_21_shaded_gson_timestamp_no_fp_and_lmx_v3_detected() {
+    use zip::DateTime;
+
+    let plugin_yml = b"name: DovuiClean\nversion: 1.0.0\nmain: com.dovuiletung.Main\n".to_vec();
+    let old_lib_dt = DateTime::from_date_and_time(2022, 3, 15, 8, 0, 0).unwrap();
+    let fresh_plugin_dt = DateTime::from_date_and_time(2026, 4, 1, 14, 0, 0).unwrap();
+
+    // Clean plugin with 40 shaded Gson classes from 2022 + 6 own classes from 2026 -> MUST NOT trigger ZIP_TIMESTAMP_SKEW
+    let mut cursor = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor);
+        let old_opts = SimpleFileOptions::default().last_modified_time(old_lib_dt);
+        let new_opts = SimpleFileOptions::default().last_modified_time(fresh_plugin_dt);
+
+        writer.start_file("plugin.yml", new_opts).unwrap();
+        writer.write_all(&plugin_yml).unwrap();
+
+        for i in 1..=40 {
+            let cname = format!("com/google/gson/internal/GsonHelper{}", i);
+            let mut g = TestClassBuilder::new(&cname, "java/lang/Object");
+            g.add_method("parse", "()V", &["gson"], &[]);
+            writer
+                .start_file(format!("{}.class", cname), old_opts)
+                .unwrap();
+            writer.write_all(&g.build()).unwrap();
+        }
+
+        let mut main_cls =
+            TestClassBuilder::new("com/dovuiletung/Main", "org/bukkit/plugin/java/JavaPlugin");
+        main_cls.add_method("onEnable", "()V", &["Dovui enabled"], &[]);
+        writer
+            .start_file("com/dovuiletung/Main.class", new_opts)
+            .unwrap();
+        writer.write_all(&main_cls.build()).unwrap();
+
+        for i in 1..=5 {
+            let cname = format!("com/dovuiletung/Quiz{}", i);
+            let mut q = TestClassBuilder::new(&cname, "java/lang/Object");
+            q.add_method("ask", "()V", &["question"], &[]);
+            writer
+                .start_file(format!("{}.class", cname), new_opts)
+                .unwrap();
+            writer.write_all(&q.build()).unwrap();
+        }
+
+        writer.finish().unwrap();
+    }
+    let clean_jar = cursor.into_inner();
+
+    let clean_report = scan_jar_bytes(
+        &clean_jar,
+        "dovuiLeTung-1.0.0.jar",
+        "dovuiLeTung-1.0.0.jar",
+        &AllowlistConfig::default(),
+    )
+    .expect("clean shaded plugin scan should succeed");
+
+    assert!(
+        !clean_report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ZIP_TIMESTAMP_SKEW"),
+        "Clean plugin with shaded 2022 Gson and 2026 plugin classes must NOT trigger ZIP_TIMESTAMP_SKEW, got: {:?}",
+        clean_report.findings
+    );
+
+    // Now verify `l/M/x/__v3_.class` injected later IS detected as Critical ZIP_TIMESTAMP_SKEW
+    let worm_dt = DateTime::from_date_and_time(2026, 5, 10, 18, 0, 0).unwrap();
+    let mut cursor2 = Cursor::new(Vec::new());
+    {
+        let mut writer = zip::ZipWriter::new(&mut cursor2);
+        let base_opts = SimpleFileOptions::default().last_modified_time(fresh_plugin_dt);
+        let worm_opts = SimpleFileOptions::default().last_modified_time(worm_dt);
+
+        writer.start_file("plugin.yml", base_opts).unwrap();
+        writer.write_all(&plugin_yml).unwrap();
+
+        for i in 1..=8 {
+            let cname = format!("com/dovuiletung/Quiz{}", i);
+            let mut q = TestClassBuilder::new(&cname, "java/lang/Object");
+            q.add_method("ask", "()V", &["question"], &[]);
+            writer
+                .start_file(format!("{}.class", cname), base_opts)
+                .unwrap();
+            writer.write_all(&q.build()).unwrap();
+        }
+
+        let mut main_cls =
+            TestClassBuilder::new("com/dovuiletung/Main", "org/bukkit/plugin/java/JavaPlugin");
+        main_cls.add_method("onEnable", "()V", &["Dovui enabled"], &[]);
+        writer
+            .start_file("com/dovuiletung/Main.class", worm_opts)
+            .unwrap();
+        writer.write_all(&main_cls.build()).unwrap();
+
+        let mut lmx = TestClassBuilder::new("l/M/x/__v3_", "java/lang/Object");
+        lmx.add_method("init", "()V", &["ok"], &[]);
+        writer
+            .start_file("l/M/x/__v3_.class", worm_opts)
+            .unwrap();
+        writer.write_all(&lmx.build()).unwrap();
+
+        writer.finish().unwrap();
+    }
+    let infected_jar = cursor2.into_inner();
+    let inf_report = scan_jar_bytes(
+        &infected_jar,
+        "dovuiLeTung-infected.jar",
+        "dovuiLeTung-infected.jar",
+        &AllowlistConfig::default(),
+    )
+    .expect("infected jar scan should succeed");
+
+    assert!(
+        inf_report
+            .findings
+            .iter()
+            .any(|f| f.rule_id == "ZIP_TIMESTAMP_SKEW" && f.severity == Severity::Critical),
+        "Expected Critical ZIP_TIMESTAMP_SKEW for l/M/x/__v3_.class + tampered entrypoint, got: {:?}",
+        inf_report.findings
+    );
+}

@@ -237,10 +237,15 @@ pub fn audit_zip_structure_with_context(
         let is_trailing_slash_class = is_trailing_slash_class_name(&cd_lower);
         let is_class_like = cd_lower.ends_with(".class") || is_trailing_slash_class;
 
-        // Track DOS modification date for .class entries (used for post-build injection timestamp skew)
+        // Track DOS modification date for primary (non-shaded) .class entries only
+        // so older shaded libraries (e.g. Gson/Kotlin built years earlier) never cause timestamp-skew FPs.
         if is_class_like {
-            if let Some((days, date_str)) = decode_dos_date(cd_mod_date) {
-                class_timestamps.push((cd_name.clone(), days, date_str));
+            let internal_name = cd_name.trim_end_matches('/').trim_end_matches(".class");
+            if crate::metadata::detect_shaded_library(internal_name, entrypoint_internal).is_none()
+            {
+                if let Some((days, date_str)) = decode_dos_date(cd_mod_date) {
+                    class_timestamps.push((cd_name.clone(), days, date_str));
+                }
             }
         }
 
@@ -1016,7 +1021,7 @@ fn is_short_obfuscated_class_entry(entry_name: &str) -> bool {
     }
     if parts.len() == 1 {
         let base = parts[0].split('$').next().unwrap_or(parts[0]);
-        return !base.is_empty() && base.len() <= 3;
+        return !base.is_empty() && (base.len() <= 3 || base.starts_with("__"));
     }
     let pkg_parts = &parts[..parts.len() - 1];
     let cls_base = parts
@@ -1027,7 +1032,23 @@ fn is_short_obfuscated_class_entry(entry_name: &str) -> bool {
         .next()
         .unwrap_or("");
     let all_short_pkg = pkg_parts.iter().all(|seg| !seg.is_empty() && seg.len() <= 2);
-    all_short_pkg && !cls_base.is_empty() && cls_base.len() <= 3
+    // Multi-segment ultra-short packages like `l/M/x/__v3_` or `a/b/Main` are always obfuscated
+    if pkg_parts.len() >= 2 && all_short_pkg {
+        return true;
+    }
+    all_short_pkg && !cls_base.is_empty() && (cls_base.len() <= 3 || cls_base.starts_with("__"))
+}
+
+fn plugin_root_package_prefix(entrypoint_internal: &str) -> Option<String> {
+    let clean = entrypoint_internal.replace('.', "/");
+    let parts: Vec<&str> = clean.split('/').collect();
+    if parts.len() >= 3 {
+        Some(format!("{}/{}/", parts[0], parts[1]))
+    } else if parts.len() == 2 {
+        Some(format!("{}/", parts[0]))
+    } else {
+        None
+    }
 }
 
 fn detect_timestamp_skew(
@@ -1048,12 +1069,13 @@ fn detect_timestamp_skew(
     else {
         return;
     };
-    // Require a clear build-date baseline (>= 50% of classes built on the same date)
+    // Require a clear build-date baseline (>= 50% of primary classes built on the same date)
     if modal_count * 100 < class_timestamps.len() * 50 {
         return;
     }
 
     let ep_entry = entrypoint_internal.map(|ep| format!("{}.class", ep.replace('.', "/")));
+    let ep_root_pkg = entrypoint_internal.and_then(plugin_root_package_prefix);
     let newer: Vec<&(String, u32, String)> = class_timestamps
         .iter()
         .filter(|(_, days, _)| *days >= modal_days.saturating_add(1))
@@ -1074,6 +1096,29 @@ fn detect_timestamp_skew(
         }
         if is_short_obfuscated_class_entry(clean_name) {
             short_obf_hits.push(clean_name);
+        }
+    }
+
+    // Anti-FP for plugins shading unlisted dependencies: if ALL sibling classes in the
+    // plugin's own root package were built on the exact same date as the entrypoint,
+    // the entrypoint was NOT tampered post-build (the older modal date belongs to embedded libs).
+    if has_entrypoint {
+        if let (Some(ref ep), Some(ref root_pkg)) = (&ep_entry, &ep_root_pkg) {
+            let siblings: Vec<&(String, u32, String)> = class_timestamps
+                .iter()
+                .filter(|(n, _, _)| n.trim_end_matches('/').starts_with(root_pkg.as_str()))
+                .collect();
+            if siblings.len() >= 2 {
+                if let Some((_, ep_days, _)) = siblings
+                    .iter()
+                    .find(|(n, _, _)| n.trim_end_matches('/') == ep.as_str())
+                {
+                    let all_siblings_same_date = siblings.iter().all(|(_, d, _)| d == ep_days);
+                    if all_siblings_same_date {
+                        has_entrypoint = false;
+                    }
+                }
+            }
         }
     }
 

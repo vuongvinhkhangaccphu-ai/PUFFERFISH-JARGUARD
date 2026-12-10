@@ -324,6 +324,8 @@ pub fn parse_class_fallback(
             let mut has_lcmp = false;
             let mut bitwise_ops: u32 = 0;
             let current_method_idx = methods.len();
+            let mut pre_super_invokestatic: Vec<String> = Vec::new();
+            let is_init_method = method_name == "<init>";
 
             for _ in 0..m_attr_count {
                 if pos + 6 > bytes.len() {
@@ -347,6 +349,10 @@ pub fn parse_class_fallback(
                         code,
                         &cp,
                         current_method_idx,
+                        is_init_method,
+                        &internal_name,
+                        super_name.as_deref(),
+                        &mut pre_super_invokestatic,
                         &mut calls,
                         &mut indy_call_indices,
                         &mut strings_referenced,
@@ -400,7 +406,7 @@ pub fn parse_class_fallback(
                 bitwise_ops,
                 array_ops: 0,
                 has_backward_branch: false,
-                pre_super_invokestatic: Vec::new(),
+                pre_super_invokestatic,
             });
         }
     }
@@ -530,6 +536,10 @@ fn walk_raw_bytecode(
     code: &[u8],
     cp: &ConstantPool,
     method_idx: usize,
+    is_init_method: bool,
+    this_class: &str,
+    super_name: Option<&str>,
+    pre_super_invokestatic: &mut Vec<String>,
     calls: &mut Vec<MethodCall>,
     indy_call_indices: &mut Vec<(usize, usize, u16)>,
     strings_referenced: &mut Vec<String>,
@@ -543,6 +553,7 @@ fn walk_raw_bytecode(
     let mut has_xor_ops = false;
     let mut has_lcmp = false;
     let mut bitwise_ops = 0u32;
+    let mut seen_super_or_this_init = !is_init_method;
 
     while pc < code.len() {
         let op = code[pc];
@@ -641,6 +652,16 @@ fn walk_raw_bytecode(
                     _ => "invokestatic",
                 };
                 if let Some((owner, name, descriptor)) = cp.member_ref(cp_idx) {
+                    if is_init_method && !seen_super_or_this_init {
+                        if op == 0xB8 {
+                            pre_super_invokestatic.push(format!("{}.{}:{}", owner, name, descriptor));
+                        } else if op == 0xB7
+                            && name == "<init>"
+                            && (owner == this_class || super_name == Some(owner.as_str()))
+                        {
+                            seen_super_or_this_init = true;
+                        }
+                    }
                     if disassembly.len() < MAX_DISASSEMBLY_LINES {
                         disassembly.push(format!(
                             "{:04}: {} {}.{}:{}",
@@ -664,6 +685,16 @@ fn walk_raw_bytecode(
                 }
                 let cp_idx = read_u16_be(code, pc + 1);
                 if let Some((owner, name, descriptor)) = cp.member_ref(cp_idx) {
+                    if is_init_method && !seen_super_or_this_init {
+                        if op == 0xB8 {
+                            pre_super_invokestatic.push(format!("{}.{}:{}", owner, name, descriptor));
+                        } else if op == 0xB7
+                            && name == "<init>"
+                            && (owner == this_class || super_name == Some(owner.as_str()))
+                        {
+                            seen_super_or_this_init = true;
+                        }
+                    }
                     if disassembly.len() < MAX_DISASSEMBLY_LINES {
                         disassembly.push(format!(
                             "{:04}: invokeinterface {}.{}:{}",
