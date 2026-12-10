@@ -26,8 +26,31 @@ const MAX_AUDIT_ENTRIES: usize = 200_000;
 const MAX_ANOMALIES: usize = 128;
 
 const ENTROPY_EXCLUDED_EXTENSIONS: &[&str] = &[
-    ".png", ".jpg", ".jpeg", ".ogg", ".gz", ".xz", ".zip", ".jar", ".woff2", ".webp", ".mp3",
-    ".wav", ".ttf", ".otf", ".class",
+    ".png",
+    ".jpg",
+    ".jpeg",
+    ".ogg",
+    ".gz",
+    ".xz",
+    ".bz2",
+    ".zst",
+    ".lz4",
+    ".zip",
+    ".jar",
+    ".woff",
+    ".woff2",
+    ".webp",
+    ".mp3",
+    ".wav",
+    ".flac",
+    ".ttf",
+    ".otf",
+    ".class",
+    ".nbt",
+    ".schem",
+    ".schematic",
+    ".litematic",
+    ".mcstructure",
 ];
 
 const CRITICAL_DESCRIPTOR_NAMES: &[&str] = &[
@@ -503,7 +526,11 @@ pub fn audit_resource_integrity(entry_name: &str, buf: &[u8]) -> Vec<ZipAnomaly>
     let is_excluded = ENTROPY_EXCLUDED_EXTENSIONS
         .iter()
         .any(|ext| lower.ends_with(ext));
-    if !is_excluded && buf.len() >= HIGH_ENTROPY_MIN_BYTES {
+    let is_known_compressed_magic = (buf.len() >= 2 && buf[0] == 0x1F && buf[1] == 0x8B) // GZIP (e.g. NBT)
+        || (buf.len() >= 4 && &buf[0..4] == b"\x28\xB5\x2F\xFD") // ZSTD
+        || (buf.len() >= 6 && &buf[0..6] == b"\xFD7zXZ\x00") // XZ
+        || (buf.len() >= 3 && &buf[0..3] == b"BZh"); // BZIP2
+    if !is_excluded && !is_known_compressed_magic && buf.len() >= HIGH_ENTROPY_MIN_BYTES {
         let entropy = shannon_entropy_bytes(buf);
         if entropy > HIGH_ENTROPY_THRESHOLD {
             anomalies.push(ZipAnomaly {

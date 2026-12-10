@@ -830,7 +830,7 @@ pub fn evaluate_classes(
                     format!("{}: {}", cls.name, cls.obfuscation_signals[0]),
                 );
             }
-            if !in_shaded {
+            if !in_shaded && jar_primary_obfuscated_classes <= 15 {
                 push_finding(
                     &mut findings,
                     make_finding(

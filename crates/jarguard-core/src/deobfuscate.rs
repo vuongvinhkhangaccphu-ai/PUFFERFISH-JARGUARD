@@ -297,8 +297,14 @@ pub fn try_bruteforce_single_byte_xor(bytes: &[u8]) -> Option<(u8, String)> {
     if bytes.len() < 5 || bytes.len() > 512 {
         return None;
     }
+    let orig_text = std::str::from_utf8(bytes).ok();
     let mut buf = vec![0u8; bytes.len()];
     for key in 1u8..=255u8 {
+        // 0x20 simply flips ASCII uppercase/lowercase (e.g. "getRuntime" -> "GETrUNTIME"),
+        // causing massive false positives on normal plaintext strings.
+        if key == 0x20 {
+            continue;
+        }
         let mut all_printable = true;
         for (i, &b) in bytes.iter().enumerate() {
             let d = b ^ key;
@@ -312,6 +318,11 @@ pub fn try_bruteforce_single_byte_xor(bytes: &[u8]) -> Option<(u8, String)> {
             continue;
         }
         if let Ok(text) = std::str::from_utf8(&buf) {
+            if let Some(orig) = orig_text {
+                if orig.eq_ignore_ascii_case(text) {
+                    continue;
+                }
+            }
             let lower = text.to_ascii_lowercase();
             if XOR_HIGH_CONFIDENCE_TARGETS
                 .iter()
