@@ -2,6 +2,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import type {
   AllowlistConfig,
+  ClassDetail,
   CustomRule,
   DiffReport,
   Finding,
@@ -63,6 +64,13 @@ export async function scanDir(path: string): Promise<ScanReport[]> {
 
 export async function scanPaths(paths: string[]): Promise<ScanReport[]> {
   return invoke<ScanReport[]>("scan_paths", { paths });
+}
+
+export async function inspectClass(
+  jarPath: string,
+  className: string
+): Promise<ClassDetail> {
+  return invoke<ClassDetail>("inspect_class", { jarPath, className });
 }
 
 export async function diffJars(

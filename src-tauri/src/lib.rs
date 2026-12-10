@@ -1,5 +1,6 @@
 mod storage;
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -7,10 +8,11 @@ use std::time::Instant;
 
 use jarguard_core::dsl::{generate_toml_rule_from_finding, CustomRule};
 use jarguard_core::fingerprint::SignatureDatabase;
-use jarguard_core::models::{AllowlistConfig, DiffReport, Finding, ScanReport};
+use jarguard_core::models::{AllowlistConfig, ClassDetail, DiffReport, Finding, ScanReport};
 use jarguard_core::{
-    collect_jar_paths, diff_jar_paths, render_diff_markdown, render_html_report,
-    render_markdown_report, scan_jar_path, scan_jar_path_with_progress, ScanOptions,
+    collect_jar_paths, diff_jar_paths, inspect_class_in_jar, render_diff_markdown,
+    render_html_report, render_markdown_report, scan_jar_path, scan_jar_path_with_progress,
+    ScanOptions,
 };
 use serde::Serialize;
 use tauri::Emitter;
@@ -45,6 +47,63 @@ fn compute_eta_ms(elapsed_ms: u64, percent: f64) -> Option<u64> {
 
 fn emit_progress(app: &tauri::AppHandle, payload: &ScanProgressPayload) {
     let _ = app.emit("scan-progress", payload);
+}
+
+/// Strips heavy per-class bytecode/method/string arrays from a ScanReport before holding it
+/// in batch memory or sending it over WebView2 IPC (prevents 0xe0000008 OOM on large plugin folders).
+/// Full class details are loaded on-demand via `inspect_class` when viewed in Class Inspector.
+fn compact_report_for_ui(report: &mut ScanReport) {
+    const MAX_CLEAN_SHADED_STUBS: usize = 1500;
+    const MAX_DECODED_STRINGS: usize = 500;
+    const MAX_FINDINGS_PER_JAR: usize = 1500;
+
+    let finding_classes: HashSet<String> = report
+        .findings
+        .iter()
+        .map(|f| f.class_name.clone())
+        .collect();
+
+    let mut clean_shaded_kept = 0usize;
+    report.classes.retain(|cls| {
+        if !cls.is_shaded || finding_classes.contains(&cls.name) {
+            return true;
+        }
+        if clean_shaded_kept < MAX_CLEAN_SHADED_STUBS {
+            clean_shaded_kept += 1;
+            true
+        } else {
+            false
+        }
+    });
+
+    for cls in &mut report.classes {
+        cls.fields.clear();
+        cls.fields.shrink_to_fit();
+        cls.methods.clear();
+        cls.methods.shrink_to_fit();
+        cls.constant_strings.clear();
+        cls.constant_strings.shrink_to_fit();
+        cls.decoded_strings.clear();
+        cls.decoded_strings.shrink_to_fit();
+        cls.interfaces.clear();
+        cls.interfaces.shrink_to_fit();
+        cls.annotations.clear();
+        cls.annotations.shrink_to_fit();
+        cls.access_flags.clear();
+        cls.access_flags.shrink_to_fit();
+    }
+    report.classes.shrink_to_fit();
+
+    if report.decoded_strings.len() > MAX_DECODED_STRINGS {
+        report.decoded_strings.sort_by_key(|d| !d.suspicious);
+        report.decoded_strings.truncate(MAX_DECODED_STRINGS);
+        report.decoded_strings.shrink_to_fit();
+    }
+
+    if report.findings.len() > MAX_FINDINGS_PER_JAR {
+        report.findings.truncate(MAX_FINDINGS_PER_JAR);
+        report.findings.shrink_to_fit();
+    }
 }
 
 fn run_batch_scan_with_progress(
@@ -170,7 +229,10 @@ fn run_batch_scan_with_progress(
         });
 
         match res {
-            Ok(rep) => reports.push(rep),
+            Ok(mut rep) => {
+                compact_report_for_ui(&mut rep);
+                reports.push(rep);
+            }
             Err(e) => errors.push(e.to_string()),
         }
 
@@ -264,6 +326,15 @@ async fn scan_paths(app: tauri::AppHandle, paths: Vec<String>) -> Result<Vec<Sca
     })
     .await
     .map_err(|e| format!("Scan paths task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn inspect_class(jar_path: String, class_name: String) -> Result<ClassDetail, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_class_in_jar(&jar_path, &class_name).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| format!("Inspect class task failed: {}", e))?
 }
 
 #[tauri::command]
@@ -464,6 +535,7 @@ pub fn run() {
             scan_jar,
             scan_dir,
             scan_paths,
+            inspect_class,
             diff_jars,
             get_allowlist,
             add_allowlist_finding,

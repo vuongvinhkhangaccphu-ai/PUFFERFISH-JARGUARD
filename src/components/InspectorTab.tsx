@@ -12,7 +12,7 @@ import {
   Terminal,
 } from "lucide-react";
 import type { Dictionary } from "../i18n/translations";
-import { javaVersionLabel } from "../lib/api";
+import { inspectClass, isTauriRuntime, javaVersionLabel } from "../lib/api";
 import type {
   ClassDetail,
   InspectorFocusTarget,
@@ -43,6 +43,10 @@ export function InspectorTab({
     {}
   );
   const [stringQuery, setStringQuery] = useState("");
+  const [loadedClasses, setLoadedClasses] = useState<
+    Record<string, ClassDetail>
+  >({});
+  const [loadingClassKey, setLoadingClassKey] = useState<string | null>(null);
 
   // Findings count map per class for quick visual markers in tree
   const findingsByClass = useMemo(() => {
@@ -121,10 +125,83 @@ export function InspectorTab({
     return Array.from(map.entries()).sort((a, b) => a[0].localeCompare(b[0]));
   }, [visibleClasses]);
 
-  const activeClass = useMemo(
+  const stubClass = useMemo(
     () => report.classes.find((c) => c.name === selectedClassName) ?? null,
     [report.classes, selectedClassName]
   );
+
+  const classCacheKey = selectedClassName
+    ? `${report.metadata.file_path}::${selectedClassName}`
+    : null;
+
+  const activeClass = useMemo(() => {
+    if (!stubClass) return null;
+    if (classCacheKey && loadedClasses[classCacheKey]) {
+      return loadedClasses[classCacheKey];
+    }
+    return stubClass;
+  }, [stubClass, classCacheKey, loadedClasses]);
+
+  // Lazy-load full class bytecode/methods/strings on demand when stub was compacted for IPC
+  useEffect(() => {
+    if (!stubClass || !classCacheKey || !selectedClassName) return;
+    if (loadedClasses[classCacheKey]) return;
+    if (!isTauriRuntime() || !report.metadata.file_path) return;
+
+    const looksCompacted =
+      stubClass.methods.length === 0 &&
+      stubClass.fields.length === 0 &&
+      stubClass.constant_strings.length === 0;
+    if (!looksCompacted) return;
+
+    let cancelled = false;
+    setLoadingClassKey(classCacheKey);
+    inspectClass(report.metadata.file_path, selectedClassName)
+      .then((detail) => {
+        if (cancelled) return;
+        setLoadedClasses((prev) => ({ ...prev, [classCacheKey]: detail }));
+        if (
+          focusTarget &&
+          focusTarget.className === selectedClassName &&
+          focusTarget.methodName
+        ) {
+          const exactIdx = focusTarget.descriptor
+            ? detail.methods.findIndex(
+                (m) =>
+                  m.name === focusTarget.methodName &&
+                  m.descriptor === focusTarget.descriptor
+              )
+            : -1;
+          if (exactIdx >= 0) {
+            setSelectedMethodIdx(exactIdx);
+          } else {
+            const nameIdx = detail.methods.findIndex(
+              (m) => m.name === focusTarget.methodName
+            );
+            setSelectedMethodIdx(nameIdx >= 0 ? nameIdx : 0);
+          }
+        }
+      })
+      .catch(() => {
+        // Keep stub gracefully if class file cannot be re-read
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingClassKey((cur) => (cur === classCacheKey ? null : cur));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    stubClass,
+    classCacheKey,
+    selectedClassName,
+    loadedClasses,
+    report.metadata.file_path,
+    focusTarget,
+  ]);
 
   const activeMethod = activeClass?.methods[selectedMethodIdx] ?? null;
 
@@ -272,6 +349,11 @@ export function InspectorTab({
                   {activeClass.is_shaded && (
                     <span className="px-2 py-0.5 rounded bg-slate-800 text-slate-300">
                       {activeClass.shaded_library ?? dict.shadedBadge}
+                    </span>
+                  )}
+                  {loadingClassKey === classCacheKey && (
+                    <span className="px-2 py-0.5 rounded bg-emerald-500/15 border border-emerald-500/30 text-emerald-300">
+                      Loading...
                     </span>
                   )}
                 </div>

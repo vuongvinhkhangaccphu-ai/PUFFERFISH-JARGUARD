@@ -910,12 +910,57 @@ pub fn inspect_class_in_jar<P: AsRef<Path>>(
     jar_path: P,
     class_query: &str,
 ) -> Result<ClassDetail, JarGuardError> {
-    let report = scan_jar_path(jar_path, &AllowlistConfig::default())?;
     let normalized = class_query
         .trim()
+        .trim_end_matches('/')
         .trim_end_matches(".class")
         .replace('.', "/");
+    let exact_entry = format!("{}.class", normalized);
+    let suffix_entry = format!("/{}.class", normalized);
 
+    // Fast path: read only the requested .class entry directly from the JAR archive (<2ms)
+    if let Ok(file) = fs::File::open(jar_path.as_ref()) {
+        if let Ok(mut archive) = ZipArchive::new(file) {
+            let mut matched_idx: Option<(usize, String)> = None;
+            for i in 0..archive.len() {
+                if let Ok(entry) = archive.by_index_raw(i) {
+                    let raw_name = entry.name();
+                    let trimmed = raw_name.trim_end_matches('/');
+                    if trimmed == exact_entry {
+                        matched_idx = Some((i, raw_name.to_string()));
+                        break;
+                    }
+                    if matched_idx.is_none() && trimmed.ends_with(&suffix_entry) {
+                        matched_idx = Some((i, raw_name.to_string()));
+                    }
+                }
+            }
+
+            if let Some((idx, entry_name)) = matched_idx {
+                if let Ok(mut entry) = archive.by_index(idx) {
+                    let mut class_bytes = Vec::new();
+                    if entry.read_to_end(&mut class_bytes).is_ok() && !class_bytes.is_empty() {
+                        let raw_anom = inspect_raw_class_anomalies(&class_bytes, &entry_name);
+                        let mut detail_res = parse_class_bytes(&class_bytes, None, &entry_name);
+                        if detail_res.is_err() {
+                            detail_res = parse_class_fallback(&class_bytes, None, &entry_name);
+                        }
+                        if let Ok(mut cls) = detail_res {
+                            cls.has_condy = raw_anom.has_condy;
+                            if !raw_anom.condy_bootstraps.is_empty() {
+                                cls.condy_bootstraps = raw_anom.condy_bootstraps;
+                            }
+                            cls.this_class_mismatch = raw_anom.this_class_mismatch;
+                            return Ok(cls);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    // Fallback for classes inside nested JARs or disguised resources
+    let report = scan_jar_path(jar_path, &AllowlistConfig::default())?;
     report
         .classes
         .into_iter()
