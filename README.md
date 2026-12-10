@@ -5,7 +5,7 @@
     Ứng dụng desktop phân tích tĩnh JVM bytecode (<code>.class</code> trong <code>.jar</code>) cho plugin &amp; mod Minecraft — chuyên rà backdoor, mã độc, hàng leak bị chèn code và so sánh Bytecode Diff 2 phiên bản. Chạy 100% offline trên Windows, không chạy Java.
   </p>
   <p>
-    <a href="https://github.com/vuongvinhkhangaccphu-ai/PufferFish-SkillSim-3D/releases/latest/download/PufferFish JarGuard_1.0.0_x64-setup.exe">
+    <a href="https://github.com/vuongvinhkhangaccphu-ai/PUFFERFISH-JARGUARD/releases/latest/download/PufferFish.JarGuard_1.0.0_x64-setup.exe">
       <img src="https://img.shields.io/badge/T%E1%BA%A2I%20V%E1%BB%80%20CHO%20WINDOWS%20(.EXE)-10B981?style=for-the-badge" alt="Tải về cho Windows (.exe)" />
     </a>
   </p>
