@@ -1,13 +1,16 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import {
   AlertCircle,
   CheckCircle2,
+  Clock,
   Code2,
   FileArchive,
   FolderSearch,
   GitCompare,
   LayoutDashboard,
+  Loader2,
   ShieldAlert,
   Upload,
   X,
@@ -29,6 +32,7 @@ import {
   exportDiffReport,
   exportReport,
   exportSignatureDb,
+  formatDurationMs,
   generateRuleToml,
   getAllowlist,
   getConfigDir,
@@ -59,6 +63,7 @@ import type {
   InspectorFocusTarget,
   Lang,
   MainTab,
+  ScanProgress,
   ScanReport,
   SignatureDatabase,
 } from "./types/jarguard";
@@ -94,6 +99,7 @@ export default function App() {
   const [selectedKey, setSelectedKey] = useState<string | null>(null);
   const [activeTab, setActiveTab] = useState<MainTab>("overview");
   const [isScanning, setIsScanning] = useState(false);
+  const [scanProgress, setScanProgress] = useState<ScanProgress | null>(null);
   const [isDragging, setIsDragging] = useState(false);
 
   // Class Inspector focus state
@@ -198,9 +204,27 @@ export default function App() {
     []
   );
 
+  useEffect(() => {
+    if (!isTauriRuntime()) return;
+    let unlisten: (() => void) | undefined;
+    listen<ScanProgress>("scan-progress", (event) => {
+      setScanProgress(event.payload);
+    })
+      .then((fn) => {
+        unlisten = fn;
+      })
+      .catch(() => {
+        // Ignore outside Tauri
+      });
+    return () => {
+      if (unlisten) unlisten();
+    };
+  }, []);
+
   const handleScanPaths = useCallback(
     async (paths: string[]) => {
       if (paths.length === 0) return;
+      setScanProgress(null);
       setIsScanning(true);
       try {
         const res = await scanPaths(paths);
@@ -210,6 +234,7 @@ export default function App() {
         showNotice("error", String(err));
       } finally {
         setIsScanning(false);
+        setScanProgress(null);
       }
     },
     [mergeScannedReports, refreshMetadataStores, showNotice]
@@ -230,6 +255,7 @@ export default function App() {
     try {
       const dir = await pickDirectory();
       if (!dir) return;
+      setScanProgress(null);
       setIsScanning(true);
       const res = await scanDir(dir);
       mergeScannedReports(res);
@@ -238,11 +264,13 @@ export default function App() {
       showNotice("error", String(err));
     } finally {
       setIsScanning(false);
+      setScanProgress(null);
     }
   }, [mergeScannedReports, refreshMetadataStores, showNotice]);
 
   const handleRescanPath = useCallback(
     async (filePath: string) => {
+      setScanProgress(null);
       setIsScanning(true);
       try {
         const rep = await scanJar(filePath);
@@ -252,6 +280,7 @@ export default function App() {
         showNotice("error", String(err));
       } finally {
         setIsScanning(false);
+        setScanProgress(null);
       }
     },
     [mergeScannedReports, refreshMetadataStores, showNotice]
@@ -526,6 +555,7 @@ export default function App() {
         hasActiveReport={activeReport !== null}
         hasActiveDiff={diffResult !== null}
         isScanning={isScanning}
+        scanProgress={scanProgress}
         policyCount={policyCount}
         onToggleLang={handleToggleLang}
         onScanJarClick={handleScanJarClick}
@@ -534,6 +564,66 @@ export default function App() {
         onExport={handleExport}
         onOpenPolicy={() => setPolicyModalOpen(true)}
       />
+
+      {/* Live Scan Progress & ETA Banner */}
+      {isScanning && (
+        <div className="shrink-0 bg-[#111827] border-b border-emerald-500/30 px-4 py-2 space-y-1.5">
+          <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-center gap-2 min-w-0">
+              <Loader2 className="w-3.5 h-3.5 text-emerald-400 animate-spin shrink-0" />
+              <span className="font-medium text-slate-200 truncate">
+                {scanProgress?.stage === "discovering"
+                  ? dict.scanStageDiscovering
+                  : scanProgress?.stage === "analyzing"
+                  ? `${dict.scanStageAnalyzing}: ${scanProgress.current_file}`
+                  : scanProgress?.stage === "done"
+                  ? dict.scanStageDone
+                  : scanProgress?.current_file
+                  ? `${dict.scanStageParsing}: ${scanProgress.current_file}`
+                  : dict.scanningStatus}
+              </span>
+              {scanProgress && scanProgress.total_jars > 0 && (
+                <span className="px-1.5 py-0.5 rounded bg-[#151C2C] border border-[#1E293B] font-mono text-[11px] text-slate-300 shrink-0">
+                  {scanProgress.current_index}/{scanProgress.total_jars} JAR
+                </span>
+              )}
+            </div>
+
+            <div className="flex items-center gap-3 font-mono text-[11.5px] shrink-0">
+              <span className="text-slate-400">
+                {dict.scanElapsed}:{" "}
+                <span className="text-slate-200">
+                  {formatDurationMs(scanProgress?.elapsed_ms ?? 0)}
+                </span>
+              </span>
+              <span className="text-slate-400 flex items-center gap-1">
+                <Clock className="w-3 h-3 text-emerald-400" />
+                <span>{dict.scanEta}:</span>
+                <span className="text-emerald-300 font-semibold">
+                  {scanProgress && scanProgress.eta_ms !== null
+                    ? `~${formatDurationMs(scanProgress.eta_ms)}`
+                    : dict.scanCalculatingEta}
+                </span>
+              </span>
+              <span className="text-emerald-400 font-bold w-12 text-right">
+                {scanProgress ? `${scanProgress.percent.toFixed(1)}%` : "0.0%"}
+              </span>
+            </div>
+          </div>
+
+          <div className="h-1.5 w-full rounded-full bg-[#0B0F17] border border-[#1E293B] overflow-hidden">
+            <div
+              className="h-full bg-emerald-500 transition-all duration-150"
+              style={{
+                width: `${Math.max(
+                  2,
+                  Math.min(100, scanProgress?.percent ?? 2)
+                )}%`,
+              }}
+            />
+          </div>
+        </div>
+      )}
 
       {/* Main Split Body */}
       <div className="flex-1 flex min-h-0">

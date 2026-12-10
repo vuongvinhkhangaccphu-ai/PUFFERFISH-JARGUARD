@@ -115,6 +115,13 @@ export interface Dictionary {
   methodsLabel: string;
   unexpectedClassesLabel: string;
   tamperedMethodsLabel: string;
+  scanElapsed: string;
+  scanEta: string;
+  scanCalculatingEta: string;
+  scanStageDiscovering: string;
+  scanStageParsing: string;
+  scanStageAnalyzing: string;
+  scanStageDone: string;
 }
 
 const VI: Dictionary = {
@@ -235,6 +242,13 @@ const VI: Dictionary = {
   methodsLabel: "hàm",
   unexpectedClassesLabel: "Class lạ không có trong bản gốc",
   tamperedMethodsLabel: "Hàm bị sửa hoặc thêm mới",
+  scanElapsed: "Đã chạy",
+  scanEta: "Dự kiến còn",
+  scanCalculatingEta: "Đang ước tính...",
+  scanStageDiscovering: "Đang liệt kê tệp .jar...",
+  scanStageParsing: "Đang đọc bytecode",
+  scanStageAnalyzing: "Đang chạy rule & call graph",
+  scanStageDone: "Hoàn tất",
 };
 
 const EN: Dictionary = {
@@ -355,6 +369,13 @@ const EN: Dictionary = {
   methodsLabel: "methods",
   unexpectedClassesLabel: "Unexpected classes",
   tamperedMethodsLabel: "Added or tampered methods",
+  scanElapsed: "Elapsed",
+  scanEta: "Est. remaining",
+  scanCalculatingEta: "Estimating...",
+  scanStageDiscovering: "Discovering .jar files...",
+  scanStageParsing: "Parsing bytecode",
+  scanStageAnalyzing: "Running rules & call graph",
+  scanStageDone: "Completed",
 };
 
 export function getDict(lang: Lang): Dictionary {

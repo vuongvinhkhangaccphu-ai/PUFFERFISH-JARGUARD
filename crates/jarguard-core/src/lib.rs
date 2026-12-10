@@ -18,6 +18,7 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Instant;
 
 use chrono::Utc;
@@ -147,6 +148,14 @@ pub fn scan_jar_path_with_options<P: AsRef<Path>>(
     path: P,
     opts: ScanOptions<'_>,
 ) -> Result<ScanReport, JarGuardError> {
+    scan_jar_path_with_progress(path, opts, |_, _| {})
+}
+
+pub fn scan_jar_path_with_progress<P: AsRef<Path>, F: Fn(usize, usize) + Sync>(
+    path: P,
+    opts: ScanOptions<'_>,
+    on_class_progress: F,
+) -> Result<ScanReport, JarGuardError> {
     let path_ref = path.as_ref();
     let path_str = path_ref.to_string_lossy().to_string();
     let file_name = path_ref
@@ -159,7 +168,7 @@ pub fn scan_jar_path_with_options<P: AsRef<Path>>(
         source,
     })?;
 
-    scan_jar_bytes_with_options(&bytes, &file_name, &path_str, opts)
+    scan_jar_bytes_with_progress(&bytes, &file_name, &path_str, opts, on_class_progress)
 }
 
 pub fn scan_jar_bytes(
@@ -185,6 +194,16 @@ pub fn scan_jar_bytes_with_options(
     file_name: &str,
     file_path: &str,
     opts: ScanOptions<'_>,
+) -> Result<ScanReport, JarGuardError> {
+    scan_jar_bytes_with_progress(bytes, file_name, file_path, opts, |_, _| {})
+}
+
+pub fn scan_jar_bytes_with_progress<F: Fn(usize, usize) + Sync>(
+    bytes: &[u8],
+    file_name: &str,
+    file_path: &str,
+    opts: ScanOptions<'_>,
+    on_class_progress: F,
 ) -> Result<ScanReport, JarGuardError> {
     let started = Instant::now();
     let default_allowlist = AllowlistConfig::default();
@@ -242,6 +261,8 @@ pub fn scan_jar_bytes_with_options(
         .map(|s| s.replace('.', "/"));
 
     // 3. Parse all .class files in parallel; fallback to raw_class parser on malformed attributes!
+    let total_raw_classes = raw_classes.len();
+    let parsed_counter = AtomicUsize::new(0);
     let parsed_results: Vec<(String, Result<ClassDetail, String>, Option<String>)> = raw_classes
         .par_iter()
         .map(|(entry_name, class_bytes)| {
@@ -268,6 +289,11 @@ pub fn scan_jar_bytes_with_options(
                     cls.condy_bootstraps = raw_anom.condy_bootstraps;
                 }
                 cls.this_class_mismatch = raw_anom.this_class_mismatch;
+            }
+
+            let done = parsed_counter.fetch_add(1, Ordering::Relaxed) + 1;
+            if done == total_raw_classes || done.is_multiple_of(16) {
+                on_class_progress(done, total_raw_classes);
             }
 
             (entry_name.clone(), detail_res, warn_msg)
@@ -811,10 +837,8 @@ pub fn scan_directory<P: AsRef<Path>>(
     )
 }
 
-pub fn scan_directory_with_options<P: AsRef<Path>>(
-    dir: P,
-    opts: ScanOptions<'_>,
-) -> Result<Vec<ScanReport>, JarGuardError> {
+/// Collect all `.jar` file paths inside a directory (up to depth 4), sorted deterministically.
+pub fn collect_jar_paths<P: AsRef<Path>>(dir: P) -> Result<Vec<PathBuf>, JarGuardError> {
     let dir_ref = dir.as_ref();
     if !dir_ref.exists() {
         return Err(JarGuardError::Io {
@@ -823,7 +847,7 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
         });
     }
 
-    let jar_paths: Vec<PathBuf> = WalkDir::new(dir_ref)
+    let mut jar_paths: Vec<PathBuf> = WalkDir::new(dir_ref)
         .max_depth(4)
         .into_iter()
         .filter_map(|e| e.ok())
@@ -836,6 +860,15 @@ pub fn scan_directory_with_options<P: AsRef<Path>>(
                 .unwrap_or(false)
         })
         .collect();
+    jar_paths.sort();
+    Ok(jar_paths)
+}
+
+pub fn scan_directory_with_options<P: AsRef<Path>>(
+    dir: P,
+    opts: ScanOptions<'_>,
+) -> Result<Vec<ScanReport>, JarGuardError> {
+    let jar_paths = collect_jar_paths(dir)?;
 
     let mut reports: Vec<ScanReport> = jar_paths
         .par_iter()

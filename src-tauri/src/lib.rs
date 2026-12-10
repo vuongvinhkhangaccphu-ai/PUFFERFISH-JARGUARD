@@ -2,55 +2,93 @@ mod storage;
 
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Instant;
 
 use jarguard_core::dsl::{generate_toml_rule_from_finding, CustomRule};
 use jarguard_core::fingerprint::SignatureDatabase;
 use jarguard_core::models::{AllowlistConfig, DiffReport, Finding, ScanReport};
 use jarguard_core::{
-    diff_jar_paths, render_diff_markdown, render_html_report, render_markdown_report,
-    scan_directory_with_options, scan_jar_path, scan_jar_path_with_options, ScanOptions,
+    collect_jar_paths, diff_jar_paths, render_diff_markdown, render_html_report,
+    render_markdown_report, scan_jar_path, scan_jar_path_with_progress, ScanOptions,
 };
+use serde::Serialize;
+use tauri::Emitter;
 use storage::{
     clear_history_file, config_dir, delete_custom_rule_by_id, load_allowlist, load_custom_rules,
     load_history, load_signature_db, record_history, save_allowlist, save_custom_rule_toml_file,
     save_signature_db, HistoryEntry,
 };
 
-#[tauri::command]
-fn scan_jar(path: String) -> Result<ScanReport, String> {
-    eprintln!("[scanner] Scanning single JAR: {}", path);
-    let allowlist = load_allowlist().unwrap_or_default();
-    let custom_rules = load_custom_rules().unwrap_or_default();
-    let sig_db = load_signature_db().ok().filter(|db| !db.plugins.is_empty());
-    let opts = ScanOptions {
-        allowlist: Some(&allowlist),
-        custom_rules: &custom_rules,
-        signature_db: sig_db.as_ref(),
-    };
-    let report = scan_jar_path_with_options(&path, opts).map_err(|e| e.to_string())?;
-    let _ = record_history(std::slice::from_ref(&report));
-    Ok(report)
+#[derive(Debug, Clone, Serialize)]
+pub struct ScanProgressPayload {
+    pub current_index: usize,
+    pub total_jars: usize,
+    pub completed_jars: usize,
+    pub current_file: String,
+    pub stage: String,
+    pub percent: f64,
+    pub elapsed_ms: u64,
+    pub eta_ms: Option<u64>,
 }
 
-#[tauri::command]
-fn scan_dir(path: String) -> Result<Vec<ScanReport>, String> {
-    eprintln!("[scanner] Scanning directory: {}", path);
-    let allowlist = load_allowlist().unwrap_or_default();
-    let custom_rules = load_custom_rules().unwrap_or_default();
-    let sig_db = load_signature_db().ok().filter(|db| !db.plugins.is_empty());
-    let opts = ScanOptions {
-        allowlist: Some(&allowlist),
-        custom_rules: &custom_rules,
-        signature_db: sig_db.as_ref(),
-    };
-    let reports = scan_directory_with_options(&path, opts).map_err(|e| e.to_string())?;
-    let _ = record_history(&reports);
-    Ok(reports)
+fn compute_eta_ms(elapsed_ms: u64, percent: f64) -> Option<u64> {
+    if percent >= 99.9 {
+        return Some(0);
+    }
+    if percent < 2.0 || elapsed_ms < 120 {
+        return None;
+    }
+    let remaining = (elapsed_ms as f64) * (100.0 - percent) / percent;
+    Some(remaining.max(0.0).round() as u64)
 }
 
-#[tauri::command]
-fn scan_paths(paths: Vec<String>) -> Result<Vec<ScanReport>, String> {
-    eprintln!("[scanner] Scanning {} dropped path(s)", paths.len());
+fn emit_progress(app: &tauri::AppHandle, payload: &ScanProgressPayload) {
+    let _ = app.emit("scan-progress", payload);
+}
+
+fn run_batch_scan_with_progress(
+    app: &tauri::AppHandle,
+    jar_paths: Vec<PathBuf>,
+) -> Result<Vec<ScanReport>, String> {
+    let started = Instant::now();
+    let total_jars = jar_paths.len();
+
+    emit_progress(
+        app,
+        &ScanProgressPayload {
+            current_index: if total_jars > 0 { 1 } else { 0 },
+            total_jars,
+            completed_jars: 0,
+            current_file: jar_paths
+                .first()
+                .and_then(|p| p.file_name())
+                .map(|s| s.to_string_lossy().to_string())
+                .unwrap_or_default(),
+            stage: "discovering".to_string(),
+            percent: 0.0,
+            elapsed_ms: 0,
+            eta_ms: None,
+        },
+    );
+
+    if total_jars == 0 {
+        emit_progress(
+            app,
+            &ScanProgressPayload {
+                current_index: 0,
+                total_jars: 0,
+                completed_jars: 0,
+                current_file: String::new(),
+                stage: "done".to_string(),
+                percent: 100.0,
+                elapsed_ms: started.elapsed().as_millis() as u64,
+                eta_ms: Some(0),
+            },
+        );
+        return Ok(Vec::new());
+    }
+
     let allowlist = load_allowlist().unwrap_or_default();
     let custom_rules = load_custom_rules().unwrap_or_default();
     let sig_db = load_signature_db().ok().filter(|db| !db.plugins.is_empty());
@@ -59,27 +97,103 @@ fn scan_paths(paths: Vec<String>) -> Result<Vec<ScanReport>, String> {
         custom_rules: &custom_rules,
         signature_db: sig_db.as_ref(),
     };
-    let mut reports: Vec<ScanReport> = Vec::new();
+
+    // Size-weighted progress so ETA stays accurate when mixing small and large JARs
+    let weights: Vec<u64> = jar_paths
+        .iter()
+        .map(|p| fs::metadata(p).map(|m| m.len().max(16_384)).unwrap_or(65_536))
+        .collect();
+    let total_weight: u64 = weights.iter().sum::<u64>().max(1);
+
+    let mut completed_weight: u64 = 0;
+    let mut reports: Vec<ScanReport> = Vec::with_capacity(total_jars);
     let mut errors: Vec<String> = Vec::new();
+    let last_emit_ms = AtomicU64::new(0);
 
-    for raw in paths {
-        let pb = PathBuf::from(&raw);
-        if pb.is_dir() {
-            match scan_directory_with_options(&pb, opts) {
-                Ok(mut dir_reports) => reports.append(&mut dir_reports),
-                Err(e) => errors.push(e.to_string()),
+    for (idx, pb) in jar_paths.iter().enumerate() {
+        let jar_weight = weights[idx];
+        let file_name = pb
+            .file_name()
+            .map(|s| s.to_string_lossy().to_string())
+            .unwrap_or_else(|| pb.to_string_lossy().to_string());
+
+        let base_percent = (completed_weight as f64 / total_weight as f64) * 100.0;
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        emit_progress(
+            app,
+            &ScanProgressPayload {
+                current_index: idx + 1,
+                total_jars,
+                completed_jars: idx,
+                current_file: file_name.clone(),
+                stage: "parsing".to_string(),
+                percent: base_percent.min(99.5),
+                elapsed_ms,
+                eta_ms: compute_eta_ms(elapsed_ms, base_percent),
+            },
+        );
+
+        let res = scan_jar_path_with_progress(pb, opts, |done_cls, total_cls| {
+            let now_ms = started.elapsed().as_millis() as u64;
+            let prev = last_emit_ms.load(Ordering::Relaxed);
+            if done_cls < total_cls && now_ms.saturating_sub(prev) < 55 {
+                return;
             }
-        } else if pb
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(|e| e.eq_ignore_ascii_case("jar"))
-            .unwrap_or(false)
-        {
-            match scan_jar_path_with_options(&pb, opts) {
-                Ok(rep) => reports.push(rep),
-                Err(e) => errors.push(e.to_string()),
-            }
+            last_emit_ms.store(now_ms, Ordering::Relaxed);
+
+            // Reserve 85% of a JAR's weight for class parsing and 15% for rule/callgraph evaluation
+            let cls_frac = if total_cls > 0 {
+                (done_cls as f64 / total_cls as f64) * 0.85
+            } else {
+                0.85
+            };
+            let cur_weight = completed_weight as f64 + (jar_weight as f64) * cls_frac;
+            let pct = ((cur_weight / total_weight as f64) * 100.0).min(99.5);
+            let stage = if done_cls >= total_cls {
+                "analyzing"
+            } else {
+                "parsing"
+            };
+            emit_progress(
+                app,
+                &ScanProgressPayload {
+                    current_index: idx + 1,
+                    total_jars,
+                    completed_jars: idx,
+                    current_file: file_name.clone(),
+                    stage: stage.to_string(),
+                    percent: pct,
+                    elapsed_ms: now_ms,
+                    eta_ms: compute_eta_ms(now_ms, pct),
+                },
+            );
+        });
+
+        match res {
+            Ok(rep) => reports.push(rep),
+            Err(e) => errors.push(e.to_string()),
         }
+
+        completed_weight = completed_weight.saturating_add(jar_weight);
+        let done_pct = ((completed_weight as f64 / total_weight as f64) * 100.0).min(100.0);
+        let elapsed_ms = started.elapsed().as_millis() as u64;
+        emit_progress(
+            app,
+            &ScanProgressPayload {
+                current_index: idx + 1,
+                total_jars,
+                completed_jars: idx + 1,
+                current_file: file_name,
+                stage: if idx + 1 == total_jars {
+                    "done".to_string()
+                } else {
+                    "parsing".to_string()
+                },
+                percent: done_pct,
+                elapsed_ms,
+                eta_ms: compute_eta_ms(elapsed_ms, done_pct),
+            },
+        );
     }
 
     if reports.is_empty() && !errors.is_empty() {
@@ -93,6 +207,63 @@ fn scan_paths(paths: Vec<String>) -> Result<Vec<ScanReport>, String> {
     });
     let _ = record_history(&reports);
     Ok(reports)
+}
+
+#[tauri::command]
+async fn scan_jar(app: tauri::AppHandle, path: String) -> Result<ScanReport, String> {
+    eprintln!("[scanner] Scanning single JAR: {}", path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut reports = run_batch_scan_with_progress(&app, vec![PathBuf::from(&path)])?;
+        reports
+            .pop()
+            .ok_or_else(|| format!("Failed to scan JAR: {}", path))
+    })
+    .await
+    .map_err(|e| format!("Scan task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn scan_dir(app: tauri::AppHandle, path: String) -> Result<Vec<ScanReport>, String> {
+    eprintln!("[scanner] Scanning directory: {}", path);
+    tauri::async_runtime::spawn_blocking(move || {
+        let jar_paths = collect_jar_paths(&path).map_err(|e| e.to_string())?;
+        run_batch_scan_with_progress(&app, jar_paths)
+    })
+    .await
+    .map_err(|e| format!("Scan directory task failed: {}", e))?
+}
+
+#[tauri::command]
+async fn scan_paths(app: tauri::AppHandle, paths: Vec<String>) -> Result<Vec<ScanReport>, String> {
+    eprintln!("[scanner] Scanning {} dropped path(s)", paths.len());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut jar_paths: Vec<PathBuf> = Vec::new();
+        let mut errors: Vec<String> = Vec::new();
+
+        for raw in paths {
+            let pb = PathBuf::from(&raw);
+            if pb.is_dir() {
+                match collect_jar_paths(&pb) {
+                    Ok(mut dir_jars) => jar_paths.append(&mut dir_jars),
+                    Err(e) => errors.push(e.to_string()),
+                }
+            } else if pb
+                .extension()
+                .and_then(|e| e.to_str())
+                .map(|e| e.eq_ignore_ascii_case("jar"))
+                .unwrap_or(false)
+            {
+                jar_paths.push(pb);
+            }
+        }
+
+        if jar_paths.is_empty() && !errors.is_empty() {
+            return Err(errors.join("; "));
+        }
+        run_batch_scan_with_progress(&app, jar_paths)
+    })
+    .await
+    .map_err(|e| format!("Scan paths task failed: {}", e))?
 }
 
 #[tauri::command]

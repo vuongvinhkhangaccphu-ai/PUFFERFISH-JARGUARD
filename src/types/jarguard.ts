@@ -265,4 +265,15 @@ export interface InspectorFocusTarget {
   nonce: number;
 }
 
+export interface ScanProgress {
+  current_index: number;
+  total_jars: number;
+  completed_jars: number;
+  current_file: string;
+  stage: string;
+  percent: number;
+  elapsed_ms: number;
+  eta_ms: number | null;
+}
+
 export type MainTab = "overview" | "findings" | "inspector" | "diff";

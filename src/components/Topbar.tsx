@@ -10,7 +10,7 @@ import {
   Loader2,
 } from "lucide-react";
 import type { Dictionary } from "../i18n/translations";
-import type { Lang, MainTab } from "../types/jarguard";
+import type { Lang, MainTab, ScanProgress } from "../types/jarguard";
 
 interface TopbarProps {
   dict: Dictionary;
@@ -19,6 +19,7 @@ interface TopbarProps {
   hasActiveReport: boolean;
   hasActiveDiff: boolean;
   isScanning: boolean;
+  scanProgress: ScanProgress | null;
   policyCount: number;
   onToggleLang: () => void;
   onScanJarClick: () => void;
@@ -35,6 +36,7 @@ export function Topbar({
   hasActiveReport,
   hasActiveDiff,
   isScanning,
+  scanProgress,
   policyCount,
   onToggleLang,
   onScanJarClick,
@@ -82,9 +84,11 @@ export function Topbar({
       {/* Center / Right: Primary Actions */}
       <div className="flex items-center gap-1.5">
         {isScanning && (
-          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs mr-1">
-            <Loader2 className="w-3.5 h-3.5 animate-spin" />
-            <span className="hidden md:inline">{dict.scanningStatus}</span>
+          <div className="flex items-center gap-1.5 px-2.5 py-1 rounded bg-emerald-500/10 border border-emerald-500/30 text-emerald-400 text-xs font-mono mr-1">
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+            <span>
+              {scanProgress ? `${Math.round(scanProgress.percent)}%` : "..."}
+            </span>
           </div>
         )}
 
